@@ -218,7 +218,7 @@ def change_password(
     try:
         validate_password_policy(payload.new_password, email=user.email)
     except ValueError as exc:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     if not verify_password(payload.current_password, user.password_hash):
         raise HTTPException(
@@ -398,14 +398,13 @@ def resend_verification(
             cooldown_seconds=settings.email_verification_resend_cooldown_seconds,
         )
 
-    # Unauthenticated flow: anti-enumeration neutral response
     neutral_message = (
         "Jeśli podany adres e-mail istnieje w systemie i wymaga potwierdzenia, "
         "wysłaliśmy nową wiadomość z linkiem aktywacyjnym."
     )
     if payload is None or payload.email is None:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=422,
             detail="Podaj adres e-mail lub zaloguj się na swoje konto.",
         )
 

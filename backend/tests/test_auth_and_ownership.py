@@ -6,7 +6,9 @@ os.environ["GEMINI_API_KEY"] = ""
 os.environ["SMTP_HOST"] = ""
 
 from fastapi.testclient import TestClient
+import pytest
 
+from app.config import get_settings
 from app.database import Base, engine, init_db
 from app.main import app
 from app.security import rate_limiter
@@ -15,9 +17,16 @@ CSRF_HEADERS = {"X-Requested-With": "XMLHttpRequest"}
 
 
 def setup_module() -> None:
+    os.environ["GEMINI_API_KEY"] = ""
+    os.environ["SMTP_HOST"] = ""
+    get_settings.cache_clear()
     Base.metadata.drop_all(bind=engine)
     init_db()
     rate_limiter.reset()
+
+
+def teardown_module() -> None:
+    get_settings.cache_clear()
 
 
 client = TestClient(app, headers=CSRF_HEADERS)
@@ -84,9 +93,14 @@ def test_examples_endpoint() -> None:
     assert len(response.json()) == 10
 
 
-def test_analyze_without_gemini_key() -> None:
-    response = client.post(
-        "/api/prompts/analyze",
-        json={"prompt": "Napisz plan marketingowy"},
-    )
-    assert response.status_code == 503
+def test_analyze_without_gemini_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "")
+    get_settings.cache_clear()
+    try:
+        response = client.post(
+            "/api/prompts/analyze",
+            json={"prompt": "Napisz plan marketingowy"},
+        )
+        assert response.status_code == 503
+    finally:
+        get_settings.cache_clear()
