@@ -336,13 +336,13 @@ function Dashboard({
             selected_variant_index: 1,
           })
           setSessionId(saved.id)
-          } catch (saveErr) {
-            if (saveErr instanceof ApiError && saveErr.status === 401) {
-              setError('')
-              onNeedAuth()
-            } else {
-              setError(`Warianty wygenerowano, ale zapis historii nie powiódł się: ${errMsg(saveErr)}`)
-            }
+        } catch (saveErr) {
+          if (saveErr instanceof ApiError && saveErr.status === 401) {
+            setError('')
+            onNeedAuth()
+          } else {
+            setError(`Warianty wygenerowano, ale zapis historii nie powiódł się: ${errMsg(saveErr)}`)
+          }
         }
       }
     } catch (err) {
@@ -404,11 +404,11 @@ function Dashboard({
         <section className="editor-card">
           <div className="section-head">
             <div><span className="eyebrow">01 / PUNKT WYJŚCIA</span><h2>Twój oryginalny prompt</h2></div>
-            <span className="char-count">{prompt.length} / 2000</span>
+            <span className="char-count">{prompt.length} / 12000</span>
           </div>
           <textarea
             value={prompt}
-            maxLength={2000}
+            maxLength={12000}
             onChange={(e) => setPrompt(e.target.value)}
             aria-label="Oryginalny prompt"
             className="prompt-textarea"
@@ -421,7 +421,7 @@ function Dashboard({
               </select>
             </label>
             <label className="context-field">Kontekst <span>(opcjonalnie)</span>
-              <input value={context} onChange={(e) => setContext(e.target.value)} placeholder="Np. dla małego zespołu SaaS" maxLength={1000} />
+              <input value={context} onChange={(e) => setContext(e.target.value)} placeholder="Np. dla małego zespołu SaaS" maxLength={4000} />
             </label>
           </div>
           <div className="privacy"><Info size={14} /> Nie dodawaj haseł ani wrażliwych danych osobowych.</div>
@@ -501,7 +501,7 @@ function Dashboard({
               </div>
               <div>
                 <span className="compare-label">{selected.name.toUpperCase()}</span>
-                <p>{selected.content.slice(0, 220)}{selected.content.length > 220 ? '…' : ''}</p>
+                <p>{selected.content.slice(0, 420)}{selected.content.length > 420 ? '…' : ''}</p>
                 {scores && (
                   <div className="score high">
                     <strong>{(scores.reduce((s, x) => s + x.improved, 0) / scores.length).toFixed(1)}</strong>

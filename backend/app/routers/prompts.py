@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field
@@ -21,7 +22,20 @@ from app.schemas import (
     PromptVariantOut,
     ScoreItem,
 )
-from app.services.gemini import generate_structured
+from app.services.gemini import GENERATION_SYSTEM_GUARD, SYSTEM_GUARD, generate_structured
+from app.services.prompt_guard import (
+    CANONICAL_VARIANT_SPECS,
+    build_generation_prompt,
+    build_refine_prompt,
+    build_repair_prompt,
+    ensure_text_completeness,
+    ensure_variant_completeness,
+    extract_critical_manifest,
+    find_missing_identifiers,
+    normalize_three_variants,
+)
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/prompts", tags=["prompts"])
 
@@ -55,12 +69,19 @@ async def analyze_prompt(payload: PromptAnalyzeRequest) -> PromptAnalyzeResponse
         "Przeanalizuj poniższy prompt użytkownika po polsku. "
         "Wskaż jasność celu, brakujący kontekst, brakujące ograniczenia, niejednoznaczności, "
         "oczekiwany format odpowiedzi i ryzyka halucynacji. "
+        "Jeśli prompt zawiera już konkretne pliki, ścieżki, wersje lub wymagania techniczne, "
+        "nie zgłaszaj ich jako brakujących — skup się wyłącznie na rzeczywistych lukach lub niejednoznacznościach. "
         "Zwróć maksymalnie 3 konkretne pytania doprecyzowujące.\n\n"
         f"Kategoria: {payload.category or 'brak'}\n"
         f"Kontekst: {payload.context or 'brak'}\n"
         f"Prompt:\n{payload.prompt}"
     )
-    raw = await generate_structured(user_prompt=task, schema=_AnalysisLLM, temperature=0.3)
+    raw = await generate_structured(
+        user_prompt=task,
+        schema=_AnalysisLLM,
+        temperature=0.3,
+        system_instruction=SYSTEM_GUARD,
+    )
     data = PromptAnalyzeResponse.model_validate(
         {
             **raw.model_dump(),
@@ -81,22 +102,94 @@ async def generate_variants(
     db: Session = Depends(get_db),
     user: User | None = Depends(get_current_user_optional),
 ) -> PromptGenerateResponse:
-    answers = "\n".join(
-        f"- P: {a.question}\n  O: {a.answer or '(pominięto)'}" for a in payload.answers
-    ) or "(brak odpowiedzi)"
-    task = (
-        "Na podstawie oryginalnego promptu i odpowiedzi użytkownika wygeneruj 3 RÓŻNE warianty:\n"
-        "1) style=krotki, name=Krótki — zwięzły i bezpośredni\n"
-        "2) style=rozbudowany, name=Rozbudowany — rola, kontekst, zadanie, ograniczenia, format\n"
-        "3) style=krok_po_kroku, name=Krok po kroku — struktura kroków i przykłady jeśli pomocne\n"
-        "Każdy wariant musi mieć explanation (kiedy użyć) oraz pełną treść content po polsku.\n\n"
-        f"Kategoria: {payload.category or 'brak'}\n"
-        f"Kontekst: {payload.context or 'brak'}\n"
-        f"Oryginalny prompt:\n{payload.prompt}\n\n"
-        f"Odpowiedzi doprecyzowujące:\n{answers}"
+    answer_pairs = [
+        (a.question, a.answer or "(pominięto)") for a in payload.answers
+    ]
+    manifest = extract_critical_manifest(
+        prompt=payload.prompt,
+        context=payload.context,
+        answers=answer_pairs,
     )
-    raw = await generate_structured(user_prompt=task, schema=_VariantsLLM, temperature=0.55)
-    variants = raw.variants[:3]
+    task = build_generation_prompt(
+        prompt=payload.prompt,
+        category=payload.category,
+        context=payload.context,
+        answers=answer_pairs,
+        manifest=manifest,
+    )
+    raw = await generate_structured(
+        user_prompt=task,
+        schema=_VariantsLLM,
+        temperature=0.25,
+        system_instruction=GENERATION_SYSTEM_GUARD,
+        max_output_tokens=8192,
+    )
+
+    variants = normalize_three_variants(raw.variants)
+
+    # Fill placeholders for any missing canonical styles before running completeness audit
+    present_styles = {v.style for v in variants}
+    if len(present_styles) < len(CANONICAL_VARIANT_SPECS):
+        for style, default_name, default_explanation in CANONICAL_VARIANT_SPECS:
+            if style not in present_styles:
+                variants.append(
+                    PromptVariantOut(
+                        name=default_name,
+                        style=style,  # type: ignore[arg-type]
+                        explanation=default_explanation,
+                        content=payload.prompt.strip(),
+                    )
+                )
+        variants = normalize_three_variants(variants)
+
+    # Audit every variant for missing critical identifiers and run targeted repair if needed
+    incomplete: list[tuple[PromptVariantOut, list[str]]] = []
+    for variant in variants:
+        missing = find_missing_identifiers(variant.content, manifest.identifiers)
+        if missing:
+            incomplete.append((variant, missing))
+
+    if incomplete:
+        logger.info(
+            "Detected incomplete generated variants (count=%d); running targeted repair pass",
+            len(incomplete),
+        )
+        repair_task = build_repair_prompt(
+            original_prompt=payload.prompt,
+            category=payload.category,
+            context=payload.context,
+            answers=answer_pairs,
+            manifest=manifest,
+            incomplete_variants=incomplete,
+        )
+        repaired_raw = await generate_structured(
+            user_prompt=repair_task,
+            schema=_VariantsLLM,
+            temperature=0.15,
+            system_instruction=GENERATION_SYSTEM_GUARD,
+            max_output_tokens=8192,
+        )
+        repaired_by_style = {
+            v.style: v for v in normalize_three_variants(repaired_raw.variants)
+        }
+        merged: list[PromptVariantOut] = []
+        for variant in variants:
+            candidate = repaired_by_style.get(variant.style)
+            if candidate is not None:
+                orig_missing = len(find_missing_identifiers(variant.content, manifest.identifiers))
+                cand_missing = len(find_missing_identifiers(candidate.content, manifest.identifiers))
+                if cand_missing <= orig_missing and candidate.content.strip():
+                    merged.append(candidate)
+                    continue
+            merged.append(variant)
+        variants = normalize_three_variants(merged)
+
+    # Deterministic final guarantee: zero critical identifiers can be lost in any variant
+    variants = [
+        ensure_variant_completeness(variant, manifest.identifiers)
+        for variant in variants
+    ]
+
     session_id = None
     if payload.save and user is not None:
         title = payload.prompt.strip()[:80] or "Sesja promptu"
@@ -129,12 +222,12 @@ async def generate_variants(
 
 
 REFINE_INSTRUCTIONS = {
-    "skroc": "Skróć prompt, zachowując sens i kluczowe wymagania. Usuń zbędne słowa.",
-    "formalny": "Zmień ton promptu na formalny i profesjonalny, bez zmiany celu.",
-    "ograniczenia": "Dodaj konkretne, praktyczne ograniczenia (zakres, długość, format, wykluczenia).",
+    "skroc": "Skróć prompt stylistycznie (usuń zbędne słowa), ale zachowaj wszystkie wymagania i identyfikatory.",
+    "formalny": "Zmień ton promptu na formalny i profesjonalny, bez zmiany celu i bez usuwania szczegółów.",
+    "ograniczenia": "Dodaj konkretne, praktyczne ograniczenia (zakres, długość, format, wykluczenia), zachowując wszystkie dotychczasowe detale.",
     "halucynacje": (
         "Dodaj instrukcje ograniczające ryzyko halucynacji: wymagaj źródeł/założeń, "
-        "oznaczania niepewności i unikania wymyślonych faktów."
+        "oznaczania niepewności i unikania wymyślonych faktów, bez usuwania dotychczasowych detali."
     ),
 }
 
@@ -142,13 +235,22 @@ REFINE_INSTRUCTIONS = {
 @router.post("/refine", response_model=PromptRefineResponse)
 async def refine_prompt(payload: PromptRefineRequest) -> PromptRefineResponse:
     instruction = REFINE_INSTRUCTIONS[payload.action]
-    task = (
-        f"Zmodyfikuj poniższy prompt według instrukcji: {instruction}\n"
-        "Zwróć tylko poprawioną pełną treść promptu w polu content.\n\n"
-        f"Prompt:\n{payload.prompt}"
+    manifest = extract_critical_manifest(prompt=payload.prompt)
+    task = build_refine_prompt(
+        prompt=payload.prompt,
+        action=payload.action,
+        instruction=instruction,
+        manifest=manifest,
     )
-    raw = await generate_structured(user_prompt=task, schema=_RefineLLM, temperature=0.35)
-    return PromptRefineResponse(content=raw.content.strip(), action=payload.action)
+    raw = await generate_structured(
+        user_prompt=task,
+        schema=_RefineLLM,
+        temperature=0.25,
+        system_instruction=GENERATION_SYSTEM_GUARD,
+        max_output_tokens=8192,
+    )
+    refined_content = ensure_text_completeness(raw.content.strip(), manifest.identifiers)
+    return PromptRefineResponse(content=refined_content, action=payload.action)
 
 
 @router.post("/evaluate", response_model=PromptEvaluateResponse)
@@ -156,10 +258,17 @@ async def evaluate_prompts(payload: PromptEvaluateRequest) -> PromptEvaluateResp
     task = (
         "Oceń oba prompty w skali 1-10 dla kryteriów: "
         "Jasność celu, Kontekst, Precyzja instrukcji, Format odpowiedzi, Kompletność. "
+        "W kryterium Kompletność i Precyzja instrukcji sprawdź, czy ulepszony prompt zachował "
+        "wszystkie pliki, ścieżki, identyfikatory, ograniczenia i wymagania z oryginału. "
         "Zwróć scores jako listę obiektów z criterion, original, improved, note. "
         "Pamiętaj, że to szacunki modelu.\n\n"
         f"ORYGINAŁ:\n{payload.original_prompt}\n\n"
         f"ULEPSZONY:\n{payload.improved_prompt}"
     )
-    raw = await generate_structured(user_prompt=task, schema=_EvalLLM, temperature=0.2)
+    raw = await generate_structured(
+        user_prompt=task,
+        schema=_EvalLLM,
+        temperature=0.2,
+        system_instruction=SYSTEM_GUARD,
+    )
     return PromptEvaluateResponse(scores=raw.scores)

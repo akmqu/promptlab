@@ -39,9 +39,9 @@ class UserOut(BaseModel):
 
 
 class PromptAnalyzeRequest(BaseModel):
-    prompt: str = Field(min_length=1, max_length=2000)
+    prompt: str = Field(min_length=1, max_length=12000)
     category: str | None = Field(default=None, max_length=80)
-    context: str | None = Field(default=None, max_length=1000)
+    context: str | None = Field(default=None, max_length=4000)
 
     @field_validator("prompt", "context", "category")
     @classmethod
@@ -70,13 +70,13 @@ class PromptAnalyzeResponse(BaseModel):
 
 class ClarifyingAnswer(BaseModel):
     question: str = Field(min_length=1, max_length=300)
-    answer: str = Field(default="", max_length=500)
+    answer: str = Field(default="", max_length=2000)
 
 
 class PromptGenerateRequest(BaseModel):
-    prompt: str = Field(min_length=1, max_length=2000)
+    prompt: str = Field(min_length=1, max_length=12000)
     category: str | None = Field(default=None, max_length=80)
-    context: str | None = Field(default=None, max_length=1000)
+    context: str | None = Field(default=None, max_length=4000)
     answers: list[ClarifyingAnswer] = Field(default_factory=list, max_length=3)
     save: bool = False
 
@@ -94,7 +94,7 @@ class PromptGenerateResponse(BaseModel):
 
 
 class PromptRefineRequest(BaseModel):
-    prompt: str = Field(min_length=1, max_length=4000)
+    prompt: str = Field(min_length=1, max_length=24000)
     action: Literal["skroc", "formalny", "ograniczenia", "halucynacje"]
 
 
@@ -104,8 +104,8 @@ class PromptRefineResponse(BaseModel):
 
 
 class PromptEvaluateRequest(BaseModel):
-    original_prompt: str = Field(min_length=1, max_length=2000)
-    improved_prompt: str = Field(min_length=1, max_length=4000)
+    original_prompt: str = Field(min_length=1, max_length=12000)
+    improved_prompt: str = Field(min_length=1, max_length=24000)
 
 
 class ScoreItem(BaseModel):
@@ -143,8 +143,8 @@ class SessionVariantOut(BaseModel):
 class SessionCreate(BaseModel):
     title: str | None = Field(default=None, max_length=200)
     category: str | None = Field(default=None, max_length=80)
-    original_prompt: str = Field(min_length=1, max_length=2000)
-    context: str | None = Field(default=None, max_length=1000)
+    original_prompt: str = Field(min_length=1, max_length=12000)
+    context: str | None = Field(default=None, max_length=4000)
     analysis_json: str | None = None
     clarifying_json: str | None = None
     evaluation_json: str | None = None
@@ -188,7 +188,7 @@ class SessionSummaryOut(BaseModel):
 
 class ExperimentVersionIn(BaseModel):
     label: Literal["V1", "V2", "V3"]
-    content: str = Field(min_length=1, max_length=4000)
+    content: str = Field(min_length=1, max_length=24000)
 
 
 class ExperimentCreate(BaseModel):
