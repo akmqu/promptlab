@@ -3,19 +3,24 @@ import os
 os.environ["DATABASE_URL"] = "sqlite:///./test_promptlab.db"
 os.environ["SECRET_KEY"] = "test-secret-key"
 os.environ["GEMINI_API_KEY"] = ""
+os.environ["SMTP_HOST"] = ""
 
 from fastapi.testclient import TestClient
 
 from app.database import Base, engine, init_db
 from app.main import app
+from app.security import rate_limiter
+
+CSRF_HEADERS = {"X-Requested-With": "XMLHttpRequest"}
 
 
 def setup_module() -> None:
     Base.metadata.drop_all(bind=engine)
     init_db()
+    rate_limiter.reset()
 
 
-client = TestClient(app)
+client = TestClient(app, headers=CSRF_HEADERS)
 
 
 def test_health() -> None:
@@ -27,10 +32,12 @@ def test_health() -> None:
 def test_register_login_and_me() -> None:
     register = client.post(
         "/api/auth/register",
-        json={"email": "anna@example.com", "password": "secret123", "display_name": "Anna"},
+        json={"email": "anna@example.com", "password": "Secret123!", "display_name": "Anna"},
     )
     assert register.status_code == 201
-    assert register.json()["email"] == "anna@example.com"
+    body = register.json()
+    assert body["email"] == "anna@example.com"
+    assert body["email_verified"] is False
 
     me = client.get("/api/auth/me")
     assert me.status_code == 200
@@ -41,7 +48,7 @@ def test_register_login_and_me() -> None:
 
     login = client.post(
         "/api/auth/login",
-        json={"email": "anna@example.com", "password": "secret123"},
+        json={"email": "anna@example.com", "password": "Secret123!"},
     )
     assert login.status_code == 200
 
@@ -50,7 +57,7 @@ def test_history_ownership() -> None:
     client.post("/api/auth/logout")
     a = client.post(
         "/api/auth/register",
-        json={"email": "a@example.com", "password": "secret123", "display_name": "Alice"},
+        json={"email": "a@example.com", "password": "Secret123!", "display_name": "Alice"},
     )
     assert a.status_code == 201
     created = client.post(
@@ -63,7 +70,7 @@ def test_history_ownership() -> None:
     client.post("/api/auth/logout")
     client.post(
         "/api/auth/register",
-        json={"email": "b@example.com", "password": "secret123", "display_name": "Bob"},
+        json={"email": "b@example.com", "password": "Secret123!", "display_name": "Bob"},
     )
     forbidden = client.get(f"/api/history/{session_id}")
     assert forbidden.status_code == 404

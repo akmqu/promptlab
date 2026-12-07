@@ -8,35 +8,53 @@ const API_BASE = (process.env.NEXT_PUBLIC_API_URL || '').replace(/\/$/, '')
 
 export class ApiError extends Error {
   status: number
-  constructor(status: number, message: string) {
+  isNetworkError: boolean
+
+  constructor(status: number, message: string, isNetworkError = false) {
     super(message)
     this.status = status
+    this.isNetworkError = isNetworkError
   }
 }
 
 async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
-  const res = await fetch(`${API_BASE}${path}`, {
-    ...options,
-    cache: 'no-store',
-    credentials: 'include',
-    headers: {
-      'Content-Type': 'application/json',
-      ...(options.headers || {}),
-    },
-  })
+  let res: Response
+  try {
+    res = await fetch(`${API_BASE}${path}`, {
+      ...options,
+      cache: 'no-store',
+      credentials: 'include',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'XMLHttpRequest',
+        ...(options.headers || {}),
+      },
+    })
+  } catch {
+    throw new ApiError(
+      0,
+      'Brak połączenia z serwerem. Sprawdź połączenie sieciowe i spróbuj ponownie.',
+      true,
+    )
+  }
 
   if (!res.ok) {
     let detail = 'Wystąpił błąd żądania'
     try {
       const data = await res.json()
-      if (typeof data?.detail === 'string') detail = data.detail
-      else if (Array.isArray(data?.detail)) {
-        detail = data.detail.map((d: { msg?: string }) => d.msg).filter(Boolean).join(', ') || detail
+      if (typeof data?.detail === 'string') {
+        detail = data.detail
+      } else if (Array.isArray(data?.detail)) {
+        detail =
+          data.detail
+            .map((d: { msg?: string }) => (d.msg || '').replace(/^Value error,\s*/i, ''))
+            .filter(Boolean)
+            .join(' ') || detail
       }
     } catch {
-      /* ignore */
+      /* ignore non-JSON error body */
     }
-    throw new ApiError(res.status, detail)
+    throw new ApiError(res.status, detail, false)
   }
 
   if (res.status === 204) return undefined as T
@@ -47,7 +65,28 @@ export type User = {
   id: number
   email: string
   display_name: string
+  email_verified: boolean
+  email_verified_at: string | null
+  password_changed_at: string | null
   created_at: string
+}
+
+export type PasswordChangeResult = {
+  message: string
+  user: User
+}
+
+export type EmailVerifyResult = {
+  message: string
+  email_verified: boolean
+  email_verified_at: string | null
+}
+
+export type ResendVerificationResult = {
+  message: string
+  sent: boolean
+  already_verified: boolean
+  cooldown_seconds: number
 }
 
 export type AnalysisResult = {
@@ -118,13 +157,34 @@ export type EvalScore = {
 }
 
 export const api = {
-  health: () => request<{ status: string; gemini_configured: boolean }>('/health'),
+  health: () =>
+    request<{ status: string; gemini_configured: boolean; smtp_configured?: boolean }>('/health'),
   session: () => request<{ authenticated: boolean; user: User | null }>('/api/auth/session'),
+  me: () => request<User>('/api/auth/me'),
   register: (body: { email: string; password: string; display_name: string }) =>
     request<User>('/api/auth/register', { method: 'POST', body: JSON.stringify(body) }),
   login: (body: { email: string; password: string }) =>
     request<User>('/api/auth/login', { method: 'POST', body: JSON.stringify(body) }),
   logout: () => request<{ message: string }>('/api/auth/logout', { method: 'POST' }),
+  changePassword: (body: {
+    current_password: string
+    new_password: string
+    confirm_password: string
+  }) =>
+    request<PasswordChangeResult>('/api/auth/change-password', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  verifyEmail: (body: { token: string }) =>
+    request<EmailVerifyResult>('/api/auth/verify-email', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  resendVerification: (body?: { email?: string }) =>
+    request<ResendVerificationResult>('/api/auth/resend-verification', {
+      method: 'POST',
+      body: JSON.stringify(body || {}),
+    }),
   analyze: (body: { prompt: string; category?: string; context?: string }) =>
     request<AnalysisResult>('/api/prompts/analyze', { method: 'POST', body: JSON.stringify(body) }),
   generate: (body: {
@@ -133,10 +193,11 @@ export const api = {
     context?: string
     answers?: { question: string; answer: string }[]
     save?: boolean
-  }) => request<{ variants: Variant[]; session_id: number | null }>('/api/prompts/generate', {
-    method: 'POST',
-    body: JSON.stringify(body),
-  }),
+  }) =>
+    request<{ variants: Variant[]; session_id: number | null }>('/api/prompts/generate', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
   refine: (body: { prompt: string; action: 'skroc' | 'formalny' | 'ograniczenia' | 'halucynacje' }) =>
     request<{ content: string; action: string }>('/api/prompts/refine', {
       method: 'POST',

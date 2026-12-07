@@ -3,7 +3,9 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, EmailStr, Field, field_validator
+from pydantic import BaseModel, EmailStr, Field, field_validator, model_validator
+
+from app.security import validate_password_policy
 
 
 class MessageOut(BaseModel):
@@ -23,6 +25,11 @@ class UserCreate(BaseModel):
             raise ValueError("Nazwa jest zbyt krótka")
         return cleaned
 
+    @model_validator(mode="after")
+    def validate_password(self) -> UserCreate:
+        validate_password_policy(self.password, email=str(self.email))
+        return self
+
 
 class UserLogin(BaseModel):
     email: EmailStr
@@ -33,9 +40,61 @@ class UserOut(BaseModel):
     id: int
     email: EmailStr
     display_name: str
+    email_verified: bool
+    email_verified_at: datetime | None = None
+    password_changed_at: datetime | None = None
     created_at: datetime
 
     model_config = {"from_attributes": True}
+
+
+class PasswordChangeRequest(BaseModel):
+    current_password: str = Field(min_length=1, max_length=128)
+    new_password: str = Field(min_length=8, max_length=128)
+    confirm_password: str = Field(min_length=8, max_length=128)
+
+    @model_validator(mode="after")
+    def validate_passwords(self) -> PasswordChangeRequest:
+        if self.new_password != self.confirm_password:
+            raise ValueError("Nowe hasło i jego potwierdzenie muszą być identyczne.")
+        if self.current_password == self.new_password:
+            raise ValueError("Nowe hasło musi różnić się od aktualnego hasła.")
+        validate_password_policy(self.new_password)
+        return self
+
+
+class PasswordChangeResponse(BaseModel):
+    message: str
+    user: UserOut
+
+
+class EmailVerifyRequest(BaseModel):
+    token: str = Field(min_length=16, max_length=256)
+
+    @field_validator("token")
+    @classmethod
+    def clean_token(cls, value: str) -> str:
+        cleaned = value.strip()
+        if len(cleaned) < 16:
+            raise ValueError("Token weryfikacyjny jest nieprawidłowy.")
+        return cleaned
+
+
+class EmailVerifyResponse(BaseModel):
+    message: str
+    email_verified: bool
+    email_verified_at: datetime | None = None
+
+
+class ResendVerificationRequest(BaseModel):
+    email: EmailStr | None = None
+
+
+class ResendVerificationResponse(BaseModel):
+    message: str
+    sent: bool
+    already_verified: bool = False
+    cooldown_seconds: int = 0
 
 
 class PromptAnalyzeRequest(BaseModel):

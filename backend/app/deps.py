@@ -12,10 +12,14 @@ def get_current_user_optional(request: Request, db: Session = Depends(get_db)) -
     token = request.cookies.get(settings.session_cookie_name)
     if not token:
         return None
-    user_id = parse_session_token(token)
-    if user_id is None:
+    parsed = parse_session_token(token)
+    if parsed is None:
         return None
-    return db.get(User, user_id)
+    user_id, session_version = parsed
+    user = db.get(User, user_id)
+    if user is None or user.session_version != session_version:
+        return None
+    return user
 
 
 def get_current_user(user: User | None = Depends(get_current_user_optional)) -> User:
