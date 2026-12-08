@@ -14,7 +14,14 @@ from sqlalchemy import select
 
 from app.config import get_settings
 from app.database import Base, SessionLocal, engine, init_db, utc_now
-from app.models import EmailVerificationToken, User
+from app.models import (
+    EmailVerificationToken,
+    Experiment,
+    ExperimentVersion,
+    PromptSession,
+    PromptVariant,
+    User,
+)
 from app.security import hash_verification_token, rate_limiter
 from app.services.email import EmailDeliveryError
 
@@ -528,3 +535,111 @@ def test_concurrent_verification_race_condition_allows_single_claim(monkeypatch:
 
     statuses = sorted([r1.status_code, r2.status_code])
     assert statuses == [200, 400]
+
+
+def test_delete_account_removes_owned_data_and_clears_session_cookie() -> None:
+    client = _new_client()
+    user = _register_user(client, "delete@example.com")
+    user_id = user["id"]
+
+    with SessionLocal() as db:
+        prompt_session = PromptSession(
+            user_id=user_id,
+            title="Zapisany prompt",
+            original_prompt="Napisz raport",
+        )
+        prompt_session.variants.append(
+            PromptVariant(
+                name="Wariant",
+                style="krotki",
+                explanation="Wariant testowy",
+                content="Napisz krótki raport",
+            )
+        )
+        experiment = Experiment(
+            user_id=user_id,
+            title="Eksperyment",
+            criteria_json='["jasność"]',
+        )
+        experiment.versions.append(ExperimentVersion(label="V1", content="Prompt testowy"))
+        db.add_all(
+            [
+                prompt_session,
+                experiment,
+                EmailVerificationToken(
+                    user_id=user_id,
+                    email="delete@example.com",
+                    token_hash="a" * 64,
+                    expires_at=utc_now() + timedelta(days=1),
+                ),
+            ]
+        )
+        db.commit()
+        prompt_session_id = prompt_session.id
+        experiment_id = experiment.id
+
+    response = client.request(
+        "DELETE",
+        "/api/auth/account",
+        json={"current_password": "StrongPass1!"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["message"] == "Konto i powiązane dane zostały trwale usunięte."
+    cookie_header = response.headers["set-cookie"]
+    assert f"{get_settings().session_cookie_name}=" in cookie_header
+    assert "Max-Age=0" in cookie_header
+    assert client.get("/api/auth/session").json() == {"authenticated": False, "user": None}
+
+    with SessionLocal() as db:
+        assert db.get(User, user_id) is None
+        assert db.get(PromptSession, prompt_session_id) is None
+        assert db.scalar(select(PromptVariant.id).where(PromptVariant.session_id == prompt_session_id)) is None
+        assert db.scalar(
+            select(EmailVerificationToken.id).where(EmailVerificationToken.user_id == user_id)
+        ) is None
+        assert db.get(Experiment, experiment_id) is None
+        assert db.scalar(
+            select(ExperimentVersion.id).where(ExperimentVersion.experiment_id == experiment_id)
+        ) is None
+
+
+def test_delete_account_rejects_wrong_current_password() -> None:
+    client = _new_client()
+    user = _register_user(client, "delete-wrong-password@example.com")
+
+    response = client.request(
+        "DELETE",
+        "/api/auth/account",
+        json={"current_password": "WrongPassword1!"},
+    )
+
+    assert response.status_code == 400
+    assert "hasło jest nieprawidłowe" in response.json()["detail"].lower()
+    assert client.get("/api/auth/session").json()["authenticated"] is True
+    with SessionLocal() as db:
+        assert db.get(User, user["id"]) is not None
+
+
+def test_delete_account_requires_current_password() -> None:
+    client = _new_client()
+    user = _register_user(client, "delete-missing-password@example.com")
+
+    response = client.request("DELETE", "/api/auth/account", json={})
+
+    assert response.status_code == 422
+    assert client.get("/api/auth/session").json()["authenticated"] is True
+    with SessionLocal() as db:
+        assert db.get(User, user["id"]) is not None
+
+
+def test_delete_account_requires_authentication() -> None:
+    client = _new_client()
+
+    response = client.request(
+        "DELETE",
+        "/api/auth/account",
+        json={"current_password": "StrongPass1!"},
+    )
+
+    assert response.status_code == 401

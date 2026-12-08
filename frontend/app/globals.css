@@ -67,6 +67,23 @@ button,input,textarea,select { font:inherit; } button { cursor:pointer; } .app-s
 .password-rule { display:inline-flex; align-items:center; gap:5px; }
 .password-rule.ok { color:var(--green); font-weight:500; }
 .password-rule.pending { color:#687487; }
+.danger-zone { margin-top:24px; background:#fff; border:1px solid #e8c1b8; border-radius:8px; overflow:hidden; }
+.danger-zone-head { padding:22px 25px; border-bottom:1px solid #f0d0c6; }
+.danger-zone-head h2 { margin:5px 0 7px; color:var(--danger); font-size:16px; }
+.danger-zone-head p { margin:0; color:var(--muted); font-size:12px; line-height:1.55; }
+.danger-zone-body { padding:20px 25px; }
+.danger-form { display:grid; gap:14px; }
+.danger-form label { display:grid; gap:6px; color:#5e697b; font-size:12px; font-weight:600; }
+.danger-form input[type="password"] { width:100%; max-width:420px; padding:9px 10px; border:1px solid #d8dde5; border-radius:5px; background:#fff; color:#303b4d; }
+.danger-form .warning-banner { margin:0; }
+.danger-form .error-banner { margin:0; }
+.danger-confirmation { display:flex!important; align-items:flex-start; gap:9px!important; }
+.danger-confirmation input { margin-top:3px; accent-color:var(--danger); }
+.danger-confirmation span { color:var(--muted); font-weight:400; }
+.danger-zone-actions { display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
+.danger-button { display:inline-flex; align-items:center; justify-content:center; gap:7px; padding:9px 13px; border:0; border-radius:5px; background:var(--danger); color:#fff; font-weight:600; }
+.danger-button:hover:not(:disabled) { background:#963f2d; }
+.danger-button:disabled { opacity:.55; cursor:not-allowed; }
 .verify-page { min-height:100vh; background:var(--background); display:flex; flex-direction:column; }
 .verify-card { max-width:520px; width:calc(100% - 32px); margin:48px auto; background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:30px; }
 .verify-card h1 { font-size:22px; margin:8px 0 10px; color:var(--navy); }
