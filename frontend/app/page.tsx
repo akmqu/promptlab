@@ -274,10 +274,11 @@ function AuthView({
 }
 
 function Landing({
-  onEnter, onAuth,
+  onEnter, onAuth, notice,
 }: {
   onEnter: (seed?: { prompt: string; category: string }) => void
   onAuth: () => void
+  notice?: string
 }) {
   const [prompt, setPrompt] = useState('Napisz ciekawy post o produktywności')
   const [category, setCategory] = useState('Marketing')
@@ -297,6 +298,11 @@ function Landing({
         </div>
       </header>
       <main className="landing-main">
+        {notice && (
+          <div className="success-banner" role="status" style={{ textAlign: 'left' }}>
+            {notice}
+          </div>
+        )}
         <span className="landing-kicker"><Sparkles size={14} /> PRZEMYŚLANE PROMPTY, LEPSZE REZULTATY</span>
         <h1>Lepsze prompty.<br /><em>Lepsze odpowiedzi.</em></h1>
         <p className="landing-subtitle">
@@ -890,12 +896,14 @@ function SettingsPage({
   onLogin,
   onUserUpdated,
   onRefreshUser,
+  onAccountDeleted,
 }: {
   user: User | null
   onLogout: () => void
   onLogin: () => void
   onUserUpdated: (updated: User) => void
   onRefreshUser: () => Promise<User | null>
+  onAccountDeleted: (message: string) => void
 }) {
   const [passwordOpen, setPasswordOpen] = useState(false)
   const [currentPassword, setCurrentPassword] = useState('')
@@ -910,6 +918,11 @@ function SettingsPage({
   const [verifyStatus, setVerifyStatus] = useState<OpStatus>('idle')
   const [verifyMessage, setVerifyMessage] = useState('')
   const [cooldownLeft, setCooldownLeft] = useState(0)
+  const [deleteOpen, setDeleteOpen] = useState(false)
+  const [deleteCurrentPassword, setDeleteCurrentPassword] = useState('')
+  const [deleteConfirmed, setDeleteConfirmed] = useState(false)
+  const [deleteStatus, setDeleteStatus] = useState<OpStatus>('idle')
+  const [deleteMessage, setDeleteMessage] = useState('')
 
   useEffect(() => {
     if (!user) return
@@ -995,6 +1008,32 @@ function SettingsPage({
       const classified = classifyApiError(err)
       setVerifyStatus(classified.status)
       setVerifyMessage(classified.message)
+    }
+  }
+
+  const submitAccountDeletion = async (e?: FormEvent) => {
+    e?.preventDefault()
+    if (!user || deleteStatus === 'submitting') return
+    if (!deleteCurrentPassword) {
+      setDeleteStatus('validation_error')
+      setDeleteMessage('Wpisz aktualne hasło, aby potwierdzić usunięcie konta.')
+      return
+    }
+    if (!deleteConfirmed) {
+      setDeleteStatus('validation_error')
+      setDeleteMessage('Zaznacz potwierdzenie, aby kontynuować.')
+      return
+    }
+
+    setDeleteStatus('submitting')
+    setDeleteMessage('')
+    try {
+      const result = await api.deleteAccount({ current_password: deleteCurrentPassword })
+      onAccountDeleted(result.message)
+    } catch (err) {
+      const classified = classifyApiError(err)
+      setDeleteStatus(classified.status)
+      setDeleteMessage(classified.message)
     }
   }
 
@@ -1305,6 +1344,117 @@ function SettingsPage({
             </div>
           </section>
         )}
+
+        {user && (
+          <section className="danger-zone" aria-labelledby="account-deletion-title">
+            <div className="danger-zone-head">
+              <span className="eyebrow">STREFA NIEBEZPIECZNA</span>
+              <h2 id="account-deletion-title">Usunięcie konta</h2>
+              <p>
+                Usunięcie konta jest trwałe i nie można go cofnąć. Zostaną usunięte Twoje zapisane prompty,
+                historia, eksperymenty i pozostałe dane konta.
+              </p>
+            </div>
+            {!deleteOpen ? (
+              <div className="danger-zone-body">
+                <button
+                  type="button"
+                  className="danger-button"
+                  onClick={() => {
+                    setDeleteOpen(true)
+                    setDeleteStatus('idle')
+                    setDeleteMessage('')
+                  }}
+                >
+                  <Trash2 size={15} /> Usuń konto
+                </button>
+              </div>
+            ) : (
+              <form className="danger-zone-body danger-form" onSubmit={submitAccountDeletion}>
+                <p id="account-deletion-warning" className="warning-banner" role="note">
+                  Ta operacja bezpowrotnie usunie konto i powiązane dane. Aby ją potwierdzić, wpisz aktualne hasło
+                  i zaznacz pole poniżej.
+                </p>
+                <label>
+                  Aktualne hasło
+                  <input
+                    type="password"
+                    value={deleteCurrentPassword}
+                    onChange={(e) => {
+                      setDeleteCurrentPassword(e.target.value)
+                      if (deleteStatus !== 'idle' && deleteStatus !== 'submitting') {
+                        setDeleteStatus('idle')
+                        setDeleteMessage('')
+                      }
+                    }}
+                    autoComplete="current-password"
+                    maxLength={128}
+                    required
+                    disabled={deleteStatus === 'submitting'}
+                  />
+                </label>
+                <label className="danger-confirmation">
+                  <input
+                    type="checkbox"
+                    checked={deleteConfirmed}
+                    onChange={(e) => {
+                      setDeleteConfirmed(e.target.checked)
+                      if (deleteStatus !== 'idle' && deleteStatus !== 'submitting') {
+                        setDeleteStatus('idle')
+                        setDeleteMessage('')
+                      }
+                    }}
+                    required
+                    disabled={deleteStatus === 'submitting'}
+                  />
+                  <span>Rozumiem, że usunięcie konta jest trwałe i obejmuje wszystkie zapisane dane.</span>
+                </label>
+                {deleteMessage && (
+                  <div className="error-banner" role="alert">
+                    <AlertCircle size={16} />
+                    <div>
+                      <span>{deleteMessage}</span>
+                      {deleteStatus === 'auth_error' && (
+                        <div style={{ marginTop: 8 }}>
+                          <button type="button" className="secondary-button" onClick={onLogin}>
+                            Zaloguj się ponownie
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
+                <div className="danger-zone-actions">
+                  <button
+                    type="submit"
+                    className="danger-button"
+                    disabled={
+                      deleteStatus === 'submitting' ||
+                      !deleteCurrentPassword ||
+                      !deleteConfirmed
+                    }
+                  >
+                    {deleteStatus === 'submitting' ? 'Usuwanie konta…' : 'Usuń trwale konto'}
+                  </button>
+                  <button
+                    type="button"
+                    className="secondary-button"
+                    disabled={deleteStatus === 'submitting'}
+                    onClick={() => {
+                      setDeleteOpen(false)
+                      setDeleteCurrentPassword('')
+                      setDeleteConfirmed(false)
+                      setDeleteStatus('idle')
+                      setDeleteMessage('')
+                    }}
+                  >
+                    Anuluj
+                  </button>
+                </div>
+              </form>
+            )}
+          </section>
+        )}
       </main>
     </div>
   )
@@ -1318,6 +1468,13 @@ export default function Page() {
   const [user, setUser] = useState<User | null>(null)
   const [seed, setSeed] = useState<{ prompt: string; category: string } | null>(null)
   const [bootstrapped, setBootstrapped] = useState(false)
+  const [accountDeleteNotice, setAccountDeleteNotice] = useState('')
+
+  useEffect(() => {
+    if (new URLSearchParams(window.location.search).get('page') === 'settings') {
+      setPage('settings')
+    }
+  }, [])
 
   const refreshSession = async () => {
     const s = await api.session()
@@ -1352,7 +1509,15 @@ export default function Page() {
 
   const handleAuthSuccess = async (u: User) => {
     setUser(u)
+    setAccountDeleteNotice('')
     setView('app')
+  }
+
+  const handleAccountDeleted = (message: string) => {
+    setUser(null)
+    setPage('dashboard')
+    setAccountDeleteNotice(message)
+    setView('landing')
   }
 
   if (!bootstrapped) {
@@ -1362,6 +1527,7 @@ export default function Page() {
   if (view === 'landing') {
     return (
       <Landing
+        notice={accountDeleteNotice}
         onAuth={() => setView('auth')}
         onEnter={(s) => {
           if (s) { setSeed(s); setFreshKey((k) => k + 1) }
@@ -1424,6 +1590,7 @@ export default function Page() {
           onLogin={() => setView('auth')}
           onUserUpdated={(updated) => setUser(updated)}
           onRefreshUser={refreshSession}
+          onAccountDeleted={handleAccountDeleted}
         />
       )}
     </div>

@@ -175,6 +175,11 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(body),
     }),
+  deleteAccount: (body: { current_password: string }) =>
+    request<{ message: string }>('/api/auth/account', {
+      method: 'DELETE',
+      body: JSON.stringify(body),
+    }),
   verifyEmail: (body: { token: string }) =>
     request<EmailVerifyResult>('/api/auth/verify-email', {
       method: 'POST',

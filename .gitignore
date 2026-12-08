@@ -19,10 +19,13 @@ dist/
 
 # Env and secrets
 .env
+*.env
 .env.local
 .env.*.local
 backend/.env
 frontend/.env.local
+!.env.example
+!backend/.env.example
 
 # Databases and local runtime
 *.db

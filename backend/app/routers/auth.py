@@ -12,6 +12,7 @@ from app.database import ensure_utc_naive, get_db, utc_now
 from app.deps import get_current_user, get_current_user_optional
 from app.models import EmailVerificationToken, User
 from app.schemas import (
+    AccountDeleteRequest,
     EmailVerifyRequest,
     EmailVerifyResponse,
     MessageOut,
@@ -238,6 +239,42 @@ def change_password(
         message="Hasło zostało zmienione. Pozostałe aktywne sesje zostały wylogowane.",
         user=UserOut.model_validate(user),
     )
+
+
+@router.delete("/account", response_model=MessageOut)
+def delete_account(
+    payload: AccountDeleteRequest,
+    request: Request,
+    response: Response,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> MessageOut:
+    client_ip = get_client_ip(request)
+    enforce_rate_limit(
+        key=f"delete-account:user:{user.id}",
+        max_attempts=5,
+        window_seconds=900,
+        detail="Zbyt wiele prób usunięcia konta.",
+    )
+    enforce_rate_limit(
+        key=f"delete-account:ip:{client_ip}",
+        max_attempts=15,
+        window_seconds=900,
+        detail="Zbyt wiele prób usunięcia konta z tego adresu.",
+    )
+
+    if not verify_password(payload.current_password, user.password_hash):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Aktualne hasło jest nieprawidłowe. Konto nie zostało usunięte.",
+        )
+
+    db.delete(user)
+    db.commit()
+
+    settings = get_settings()
+    response.delete_cookie(settings.session_cookie_name, path="/")
+    return MessageOut(message="Konto i powiązane dane zostały trwale usunięte.")
 
 
 @router.post("/verify-email", response_model=EmailVerifyResponse)
