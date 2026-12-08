@@ -2,9 +2,10 @@
 
 import { useEffect, useState, type FormEvent } from 'react'
 import {
-  ArrowRight, BarChart3, BookOpen, Check, ChevronDown, ChevronRight, Copy,
-  History, Info, Lightbulb, LogOut, Menu, Plus, Search, Settings, Sparkles,
-  TestTube2, Trash2, Wand2, X, Zap,
+  AlertCircle, ArrowRight, BarChart3, BookOpen, Check, CheckCircle2, ChevronDown,
+  ChevronRight, Copy, Eye, EyeOff, History, Info, KeyRound, Lightbulb, LogOut,
+  Mail, Menu, Plus, RefreshCw, Search, Settings, ShieldAlert, ShieldCheck,
+  Sparkles, TestTube2, Trash2, Wand2, X, Zap,
 } from 'lucide-react'
 import {
   AnalysisResult, ApiError, EvalScore, Example, Experiment, SessionSummary,
@@ -21,6 +22,8 @@ const navItems = [
 
 const CATEGORIES = ['Marketing', 'Pisanie', 'Programowanie', 'Edukacja', 'Produktywność', 'Tłumaczenie', 'Prezentacje', 'Planowanie', 'Inne']
 
+type OpStatus = 'idle' | 'submitting' | 'success' | 'validation_error' | 'auth_error' | 'server_error' | 'network_error'
+
 function Logo() {
   return (
     <div className="brand">
@@ -34,6 +37,36 @@ function errMsg(e: unknown) {
   if (e instanceof ApiError) return e.message
   if (e instanceof Error) return e.message
   return 'Nieoczekiwany błąd'
+}
+
+function classifyApiError(e: unknown): { status: OpStatus; message: string } {
+  if (e instanceof ApiError) {
+    if (e.isNetworkError || e.status === 0) {
+      return { status: 'network_error', message: e.message }
+    }
+    if (e.status === 401 || e.status === 403) {
+      return { status: 'auth_error', message: e.message }
+    }
+    if (e.status === 400 || e.status === 422 || e.status === 429) {
+      return { status: 'validation_error', message: e.message }
+    }
+    return { status: 'server_error', message: e.message }
+  }
+  return { status: 'server_error', message: errMsg(e) }
+}
+
+function evaluatePasswordRules(password: string, confirmPassword: string, currentPassword: string, email?: string) {
+  const byteLength = new TextEncoder().encode(password).length
+  return {
+    minLength: password.length >= 8,
+    maxBytes: byteLength <= 72,
+    hasLower: /[a-z\p{Ll}]/u.test(password),
+    hasUpper: /[A-Z\p{Lu}]/u.test(password),
+    hasDigitOrSymbol: /[0-9]|[^A-Za-z0-9\p{L}]/u.test(password),
+    notSameAsCurrent: !currentPassword || password !== currentPassword,
+    notSameAsEmail: !email || password.trim().toLowerCase() !== email.trim().toLowerCase(),
+    matchesConfirm: password.length > 0 && password === confirmPassword,
+  }
 }
 
 function Sidebar({
@@ -67,7 +100,13 @@ function Sidebar({
       <div className="sidebar-bottom">
         <div className="demo-note">
           <Info size={14} />
-          <span>{user ? 'Konto aktywne' : 'Tryb gościa — historia lokalna nie jest zapisywana'}</span>
+          <span>
+            {user
+              ? user.email_verified
+                ? 'Konto aktywne · E-mail potwierdzony'
+                : 'Konto aktywne · E-mail niepotwierdzony'
+              : 'Tryb gościa — historia lokalna nie jest zapisywana'}
+          </span>
         </div>
         <div className="profile">
           <div className="avatar">{(user?.display_name || 'Gość').slice(0, 2).toUpperCase()}</div>
@@ -127,19 +166,32 @@ function AuthView({
   const [mode, setMode] = useState<'login' | 'register'>('login')
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
+  const [showPassword, setShowPassword] = useState(false)
   const [displayName, setDisplayName] = useState('')
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
 
+  const rules = evaluatePasswordRules(password, password, '', email)
+
   const submit = async (e: FormEvent) => {
     e.preventDefault()
-    setLoading(true)
     setError('')
+    if (mode === 'register') {
+      if (!rules.minLength || !rules.maxBytes || !rules.hasLower || !rules.hasUpper || !rules.hasDigitOrSymbol) {
+        setError('Hasło musi mieć 8–72 bajtów oraz zawierać małą literę, wielką literę i cyfrę lub znak specjalny.')
+        return
+      }
+      if (!rules.notSameAsEmail) {
+        setError('Hasło nie może być identyczne z adresem e-mail.')
+        return
+      }
+    }
+
+    setLoading(true)
     try {
       await (mode === 'login'
         ? api.login({ email, password })
         : api.register({ email, password, display_name: displayName }))
-      // Confirm the session cookie is actually usable (not only the JSON body).
       const session = await api.session()
       if (!session.authenticated || !session.user) {
         throw new Error(
@@ -165,24 +217,55 @@ function AuthView({
         <p>Sesja jest przechowywana w bezpiecznym cookie HttpOnly.</p>
         {mode === 'register' && (
           <label>Imię lub nazwa
-            <input value={displayName} onChange={(e) => setDisplayName(e.target.value)} required minLength={2} />
+            <input value={displayName} onChange={(e) => setDisplayName(e.target.value)} required minLength={2} maxLength={120} />
           </label>
         )}
         <label>E-mail
           <input type="email" value={email} onChange={(e) => setEmail(e.target.value)} required />
         </label>
         <label>Hasło
-          <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} required minLength={8} />
+          <div className="password-field-wrap">
+            <input
+              type={showPassword ? 'text' : 'password'}
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              required
+              minLength={8}
+              maxLength={128}
+              autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
+            />
+            <button
+              type="button"
+              className="password-toggle-btn"
+              onClick={() => setShowPassword((prev) => !prev)}
+              aria-label={showPassword ? 'Ukryj hasło' : 'Pokaż hasło'}
+            >
+              {showPassword ? <EyeOff size={16} /> : <Eye size={16} />}
+            </button>
+          </div>
         </label>
-        {error && <div className="error-banner">{error}</div>}
+        {mode === 'register' && (
+          <div className="password-rules" style={{ marginBottom: 14 }}>
+            <span className={`password-rule ${rules.minLength && rules.maxBytes ? 'ok' : 'pending'}`}>
+              {rules.minLength && rules.maxBytes ? <Check size={13} /> : <Info size={13} />} Min. 8 znaków (maks. 72 B)
+            </span>
+            <span className={`password-rule ${rules.hasLower && rules.hasUpper ? 'ok' : 'pending'}`}>
+              {rules.hasLower && rules.hasUpper ? <Check size={13} /> : <Info size={13} />} Mała i wielka litera
+            </span>
+            <span className={`password-rule ${rules.hasDigitOrSymbol ? 'ok' : 'pending'}`}>
+              {rules.hasDigitOrSymbol ? <Check size={13} /> : <Info size={13} />} Cyfra lub znak specjalny
+            </span>
+          </div>
+        )}
+        {error && <div className="error-banner"><AlertCircle size={16} /><span>{error}</span></div>}
         <button className="primary-button" type="submit" disabled={loading} style={{ width: '100%' }}>
           {loading ? 'Proszę czekać…' : mode === 'login' ? 'Zaloguj' : 'Zarejestruj'}
         </button>
         <div className="auth-switch">
           {mode === 'login' ? (
-            <>Nie masz konta? <button type="button" onClick={() => setMode('register')}>Zarejestruj się</button></>
+            <>Nie masz konta? <button type="button" onClick={() => { setMode('register'); setError('') }}>Zarejestruj się</button></>
           ) : (
-            <>Masz już konto? <button type="button" onClick={() => setMode('login')}>Zaloguj się</button></>
+            <>Masz już konto? <button type="button" onClick={() => { setMode('login'); setError('') }}>Zaloguj się</button></>
           )}
         </div>
       </form>
@@ -336,13 +419,13 @@ function Dashboard({
             selected_variant_index: 1,
           })
           setSessionId(saved.id)
-          } catch (saveErr) {
-            if (saveErr instanceof ApiError && saveErr.status === 401) {
-              setError('')
-              onNeedAuth()
-            } else {
-              setError(`Warianty wygenerowano, ale zapis historii nie powiódł się: ${errMsg(saveErr)}`)
-            }
+        } catch (saveErr) {
+          if (saveErr instanceof ApiError && saveErr.status === 401) {
+            setError('')
+            onNeedAuth()
+          } else {
+            setError(`Warianty wygenerowano, ale zapis historii nie powiódł się: ${errMsg(saveErr)}`)
+          }
         }
       }
     } catch (err) {
@@ -404,11 +487,11 @@ function Dashboard({
         <section className="editor-card">
           <div className="section-head">
             <div><span className="eyebrow">01 / PUNKT WYJŚCIA</span><h2>Twój oryginalny prompt</h2></div>
-            <span className="char-count">{prompt.length} / 2000</span>
+            <span className="char-count">{prompt.length} / 12000</span>
           </div>
           <textarea
             value={prompt}
-            maxLength={2000}
+            maxLength={12000}
             onChange={(e) => setPrompt(e.target.value)}
             aria-label="Oryginalny prompt"
             className="prompt-textarea"
@@ -421,7 +504,7 @@ function Dashboard({
               </select>
             </label>
             <label className="context-field">Kontekst <span>(opcjonalnie)</span>
-              <input value={context} onChange={(e) => setContext(e.target.value)} placeholder="Np. dla małego zespołu SaaS" maxLength={1000} />
+              <input value={context} onChange={(e) => setContext(e.target.value)} placeholder="Np. dla małego zespołu SaaS" maxLength={4000} />
             </label>
           </div>
           <div className="privacy"><Info size={14} /> Nie dodawaj haseł ani wrażliwych danych osobowych.</div>
@@ -501,7 +584,7 @@ function Dashboard({
               </div>
               <div>
                 <span className="compare-label">{selected.name.toUpperCase()}</span>
-                <p>{selected.content.slice(0, 220)}{selected.content.length > 220 ? '…' : ''}</p>
+                <p>{selected.content.slice(0, 420)}{selected.content.length > 420 ? '…' : ''}</p>
                 {scores && (
                   <div className="score high">
                     <strong>{(scores.reduce((s, x) => s + x.improved, 0) / scores.length).toFixed(1)}</strong>
@@ -512,12 +595,14 @@ function Dashboard({
             </div>
             {scores && (
               <div className="info-banner" style={{ marginTop: 14 }}>
-                {disclaimer || 'Oceny są szacunkami modelu AI, nie obiektywnymi pomiarami.'}
-                <ul style={{ margin: '8px 0 0', paddingLeft: 18 }}>
-                  {scores.map((s) => (
-                    <li key={s.criterion}>{s.criterion}: {s.original} → {s.improved}{s.note ? ` — ${s.note}` : ''}</li>
-                  ))}
-                </ul>
+                <div>
+                  {disclaimer || 'Oceny są szacunkami modelu AI, nie obiektywnymi pomiarami.'}
+                  <ul style={{ margin: '8px 0 0', paddingLeft: 18 }}>
+                    {scores.map((s) => (
+                      <li key={s.criterion}>{s.criterion}: {s.original} → {s.improved}{s.note ? ` — ${s.note}` : ''}</li>
+                    ))}
+                  </ul>
+                </div>
               </div>
             )}
             <div className="quick-actions">
@@ -799,35 +884,427 @@ function ExperimentsPage({ user, onNeedAuth }: { user: User | null; onNeedAuth: 
   )
 }
 
-function SettingsPage({ user, onLogout, onLogin }: { user: User | null; onLogout: () => void; onLogin: () => void }) {
+function SettingsPage({
+  user,
+  onLogout,
+  onLogin,
+  onUserUpdated,
+  onRefreshUser,
+}: {
+  user: User | null
+  onLogout: () => void
+  onLogin: () => void
+  onUserUpdated: (updated: User) => void
+  onRefreshUser: () => Promise<User | null>
+}) {
+  const [passwordOpen, setPasswordOpen] = useState(false)
+  const [currentPassword, setCurrentPassword] = useState('')
+  const [newPassword, setNewPassword] = useState('')
+  const [confirmPassword, setConfirmPassword] = useState('')
+  const [showCurrent, setShowCurrent] = useState(false)
+  const [showNew, setShowNew] = useState(false)
+  const [showConfirm, setShowConfirm] = useState(false)
+  const [pwdStatus, setPwdStatus] = useState<OpStatus>('idle')
+  const [pwdMessage, setPwdMessage] = useState('')
+
+  const [verifyStatus, setVerifyStatus] = useState<OpStatus>('idle')
+  const [verifyMessage, setVerifyMessage] = useState('')
+  const [cooldownLeft, setCooldownLeft] = useState(0)
+
+  useEffect(() => {
+    if (!user) return
+    void onRefreshUser().catch(() => {
+      /* handled by parent session check */
+    })
+  }, [])
+
+  useEffect(() => {
+    if (cooldownLeft <= 0) return
+    const timer = window.setInterval(() => {
+      setCooldownLeft((prev) => (prev > 1 ? prev - 1 : 0))
+    }, 1000)
+    return () => window.clearInterval(timer)
+  }, [cooldownLeft])
+
+  const rules = evaluatePasswordRules(newPassword, confirmPassword, currentPassword, user?.email)
+  const isPasswordFormValid =
+    currentPassword.length > 0 &&
+    rules.minLength &&
+    rules.maxBytes &&
+    rules.hasLower &&
+    rules.hasUpper &&
+    rules.hasDigitOrSymbol &&
+    rules.notSameAsCurrent &&
+    rules.notSameAsEmail &&
+    rules.matchesConfirm
+
+  const submitPasswordChange = async (e?: FormEvent) => {
+    e?.preventDefault()
+    if (!user) return
+
+    if (!currentPassword) {
+      setPwdStatus('validation_error')
+      setPwdMessage('Wpisz aktualne hasło.')
+      return
+    }
+    if (!isPasswordFormValid) {
+      setPwdStatus('validation_error')
+      setPwdMessage('Nowe hasło nie spełnia wszystkich wymagań bezpieczeństwa lub potwierdzenie nie jest zgodne.')
+      return
+    }
+
+    setPwdStatus('submitting')
+    setPwdMessage('')
+    try {
+      const res = await api.changePassword({
+        current_password: currentPassword,
+        new_password: newPassword,
+        confirm_password: confirmPassword,
+      })
+      onUserUpdated(res.user)
+      setCurrentPassword('')
+      setNewPassword('')
+      setConfirmPassword('')
+      setShowCurrent(false)
+      setShowNew(false)
+      setShowConfirm(false)
+      setPwdStatus('success')
+      setPwdMessage(res.message)
+    } catch (err) {
+      const classified = classifyApiError(err)
+      setPwdStatus(classified.status)
+      setPwdMessage(classified.message)
+    }
+  }
+
+  const triggerResendVerification = async () => {
+    if (!user || verifyStatus === 'submitting' || cooldownLeft > 0) return
+    setVerifyStatus('submitting')
+    setVerifyMessage('')
+    try {
+      const res = await api.resendVerification()
+      setVerifyStatus('success')
+      setVerifyMessage(res.message)
+      if (res.cooldown_seconds > 0) {
+        setCooldownLeft(res.cooldown_seconds)
+      }
+      if (res.already_verified) {
+        await onRefreshUser()
+      }
+    } catch (err) {
+      const classified = classifyApiError(err)
+      setVerifyStatus(classified.status)
+      setVerifyMessage(classified.message)
+    }
+  }
+
   return (
     <div className="page-wrap">
-      <header className="topbar"><div className="breadcrumbs"><span>PromptLab</span><ChevronRight size={14} /><strong>Ustawienia</strong></div></header>
+      <header className="topbar">
+        <div className="breadcrumbs"><span>PromptLab</span><ChevronRight size={14} /><strong>Ustawienia</strong></div>
+      </header>
       <main className="subpage">
-        <div className="page-intro"><div><span className="eyebrow">WORKSPACE</span><h1>Ustawienia</h1><p>Konto i podstawowe informacje o prywatności.</p></div></div>
+        <div className="page-intro">
+          <div>
+            <span className="eyebrow">WORKSPACE</span>
+            <h1>Ustawienia</h1>
+            <p>Konto, status bezpieczeństwa i podstawowe informacje o prywatności.</p>
+          </div>
+        </div>
+
         <div className="settings-list">
           <div className="setting-row">
-            <div><strong>Konto</strong><span>{user ? `${user.display_name} · ${user.email}` : 'Jesteś w trybie gościa.'}</span></div>
-            {user ? <button className="secondary-button" onClick={onLogout}>Wyloguj</button> : <button className="primary-button" onClick={onLogin}>Zaloguj / Zarejestruj</button>}
+            <div>
+              <strong>Konto</strong>
+              <span>
+                {user
+                  ? `${user.display_name} · ${user.email} · Utworzono ${new Date(user.created_at).toLocaleDateString('pl-PL')}`
+                  : 'Jesteś w trybie gościa. Zaloguj się, aby zarządzać bezpieczeństwem konta.'}
+              </span>
+            </div>
+            {user
+              ? <button className="secondary-button" onClick={onLogout}>Wyloguj</button>
+              : <button className="primary-button" onClick={onLogin}>Zaloguj / Zarejestruj</button>}
           </div>
           <div className="setting-row">
             <div><strong>Język interfejsu</strong><span>Interfejs jest dostępny po polsku.</span></div>
             <select disabled defaultValue="Polski"><option>Polski</option></select>
-          </div>
-          <div className="setting-row muted-row">
-            <div><strong>Powiadomienia e-mail</strong><span>Funkcja planowana — przełącznik nie zmienia jeszcze zachowania aplikacji.</span></div>
-            <span className="coming">WKRÓTCE</span>
           </div>
           <div className="setting-row">
             <div>
               <strong>Prywatność</strong>
               <span>
                 Prompty są wysyłane do backendu i (przy włączonym Gemini) do Google AI.
-                Nie dodawaj haseł ani wrażliwych danych. Lokalnie dane konta są w SQLite.
+                Nie dodawaj haseł ani wrażliwych danych osobowych do treści promptów.
               </span>
             </div>
           </div>
         </div>
+
+        {user && (
+          <section className="security-section" aria-label="Bezpieczeństwo konta">
+            <div className="security-section-head">
+              <span className="eyebrow">OCHRONA KONTA</span>
+              <h2>Bezpieczeństwo konta</h2>
+            </div>
+
+            {!user.email_verified && (
+              <div className="warning-banner" role="status">
+                <ShieldAlert size={18} style={{ flex: 'none', marginTop: 1 }} />
+                <div>
+                  <strong>Wymagane działanie: potwierdź swój adres e-mail</strong>
+                  <div>
+                    Adres <strong>{user.email}</strong> nie został jeszcze potwierdzony.
+                    Sprawdź skrzynkę odbiorczą i otwórz jednorazowy link weryfikacyjny lub wyślij nową wiadomość poniżej.
+                  </div>
+                </div>
+              </div>
+            )}
+
+            <div className="settings-list">
+              <div className="setting-row">
+                <div>
+                  <strong>
+                    Status adresu e-mail
+                    {user.email_verified ? (
+                      <span className="badge-verified"><CheckCircle2 size={12} /> Potwierdzony</span>
+                    ) : (
+                      <span className="badge-unverified"><AlertCircle size={12} /> Niepotwierdzony</span>
+                    )}
+                  </strong>
+                  <span>
+                    {user.email_verified
+                      ? user.email_verified_at
+                        ? `Adres ${user.email} został potwierdzony ${new Date(user.email_verified_at).toLocaleString('pl-PL')}.`
+                        : `Adres ${user.email} jest potwierdzony.`
+                      : `Adres ${user.email} oczekuje na potwierdzenie. Link weryfikacyjny jest jednorazowy i ważny 24 godziny.`}
+                  </span>
+                </div>
+                {!user.email_verified && (
+                  <div className="security-actions-group">
+                    <button
+                      type="button"
+                      className="secondary-button"
+                      onClick={triggerResendVerification}
+                      disabled={verifyStatus === 'submitting' || cooldownLeft > 0}
+                    >
+                      <Mail size={14} />
+                      {verifyStatus === 'submitting'
+                        ? 'Wysyłanie…'
+                        : cooldownLeft > 0
+                          ? `Odczekaj ${cooldownLeft} s`
+                          : 'Wyślij link ponownie'}
+                    </button>
+                    <a className="secondary-button" href="/verify-email" style={{ textDecoration: 'none' }}>
+                      Mam już token
+                    </a>
+                  </div>
+                )}
+              </div>
+
+              {verifyMessage && (
+                <div style={{ padding: '0 25px' }}>
+                  <div className={verifyStatus === 'success' ? 'success-banner' : 'error-banner'} role="status">
+                    {verifyStatus === 'success' ? <CheckCircle2 size={16} /> : <AlertCircle size={16} />}
+                    <div style={{ flex: 1 }}>
+                      <span>{verifyMessage}</span>
+                      {(verifyStatus === 'network_error' || verifyStatus === 'server_error') && (
+                        <div style={{ marginTop: 8 }}>
+                          <button type="button" className="secondary-button" onClick={triggerResendVerification}>
+                            <RefreshCw size={13} /> Spróbuj ponownie
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              <div className="setting-row">
+                <div>
+                  <strong>Hasło i aktywne sesje</strong>
+                  <span>
+                    {user.password_changed_at
+                      ? `Ostatnia zmiana hasła: ${new Date(user.password_changed_at).toLocaleString('pl-PL')}. Zmiana hasła wylogowuje pozostałe sesje.`
+                      : 'Hasło nie było zmieniane od utworzenia konta. Zmiana hasła automatycznie wyloguje wszystkie inne aktywne sesje.'}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="secondary-button"
+                  onClick={() => {
+                    setPasswordOpen((prev) => !prev)
+                    setPwdStatus('idle')
+                    setPwdMessage('')
+                  }}
+                >
+                  <KeyRound size={14} /> {passwordOpen ? 'Zamknij formularz' : 'Zmień hasło'}
+                </button>
+              </div>
+
+              {passwordOpen && (
+                <form className="password-panel" onSubmit={submitPasswordChange} noValidate>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, color: 'var(--navy)', fontWeight: 600, fontSize: 13 }}>
+                    <ShieldCheck size={16} color="var(--blue)" />
+                    <span>Zmiana hasła do konta</span>
+                  </div>
+
+                  <div className="password-form-grid">
+                    <label>
+                      Aktualne hasło
+                      <div className="password-field-wrap">
+                        <input
+                          type={showCurrent ? 'text' : 'password'}
+                          value={currentPassword}
+                          onChange={(e) => {
+                            setCurrentPassword(e.target.value)
+                            if (pwdStatus !== 'idle' && pwdStatus !== 'submitting') setPwdStatus('idle')
+                          }}
+                          disabled={pwdStatus === 'submitting'}
+                          autoComplete="current-password"
+                          required
+                        />
+                        <button
+                          type="button"
+                          className="password-toggle-btn"
+                          onClick={() => setShowCurrent((v) => !v)}
+                          aria-label={showCurrent ? 'Ukryj aktualne hasło' : 'Pokaż aktualne hasło'}
+                        >
+                          {showCurrent ? <EyeOff size={15} /> : <Eye size={15} />}
+                        </button>
+                      </div>
+                    </label>
+
+                    <label>
+                      Nowe hasło
+                      <div className="password-field-wrap">
+                        <input
+                          type={showNew ? 'text' : 'password'}
+                          value={newPassword}
+                          onChange={(e) => {
+                            setNewPassword(e.target.value)
+                            if (pwdStatus !== 'idle' && pwdStatus !== 'submitting') setPwdStatus('idle')
+                          }}
+                          disabled={pwdStatus === 'submitting'}
+                          autoComplete="new-password"
+                          maxLength={128}
+                          required
+                        />
+                        <button
+                          type="button"
+                          className="password-toggle-btn"
+                          onClick={() => setShowNew((v) => !v)}
+                          aria-label={showNew ? 'Ukryj nowe hasło' : 'Pokaż nowe hasło'}
+                        >
+                          {showNew ? <EyeOff size={15} /> : <Eye size={15} />}
+                        </button>
+                      </div>
+                    </label>
+
+                    <label>
+                      Potwierdź nowe hasło
+                      <div className="password-field-wrap">
+                        <input
+                          type={showConfirm ? 'text' : 'password'}
+                          value={confirmPassword}
+                          onChange={(e) => {
+                            setConfirmPassword(e.target.value)
+                            if (pwdStatus !== 'idle' && pwdStatus !== 'submitting') setPwdStatus('idle')
+                          }}
+                          disabled={pwdStatus === 'submitting'}
+                          autoComplete="new-password"
+                          maxLength={128}
+                          required
+                        />
+                        <button
+                          type="button"
+                          className="password-toggle-btn"
+                          onClick={() => setShowConfirm((v) => !v)}
+                          aria-label={showConfirm ? 'Ukryj potwierdzenie hasła' : 'Pokaż potwierdzenie hasła'}
+                        >
+                          {showConfirm ? <EyeOff size={15} /> : <Eye size={15} />}
+                        </button>
+                      </div>
+                    </label>
+                  </div>
+
+                  <div className="password-rules" aria-label="Wymagania dotyczące hasła">
+                    <span className={`password-rule ${rules.minLength && rules.maxBytes ? 'ok' : 'pending'}`}>
+                      {rules.minLength && rules.maxBytes ? <Check size={13} /> : <Info size={13} />} 8 znaków (maks. 72 bajty)
+                    </span>
+                    <span className={`password-rule ${rules.hasLower ? 'ok' : 'pending'}`}>
+                      {rules.hasLower ? <Check size={13} /> : <Info size={13} />} Mała litera
+                    </span>
+                    <span className={`password-rule ${rules.hasUpper ? 'ok' : 'pending'}`}>
+                      {rules.hasUpper ? <Check size={13} /> : <Info size={13} />} Wielka litera
+                    </span>
+                    <span className={`password-rule ${rules.hasDigitOrSymbol ? 'ok' : 'pending'}`}>
+                      {rules.hasDigitOrSymbol ? <Check size={13} /> : <Info size={13} />} Cyfra lub znak specjalny
+                    </span>
+                    <span className={`password-rule ${rules.notSameAsCurrent && rules.notSameAsEmail ? 'ok' : 'pending'}`}>
+                      {rules.notSameAsCurrent && rules.notSameAsEmail ? <Check size={13} /> : <Info size={13} />} Różne od obecnego i e-maila
+                    </span>
+                    <span className={`password-rule ${rules.matchesConfirm ? 'ok' : 'pending'}`}>
+                      {rules.matchesConfirm ? <Check size={13} /> : <Info size={13} />} Zgodne potwierdzenie
+                    </span>
+                  </div>
+
+                  {pwdMessage && (
+                    <div
+                      className={pwdStatus === 'success' ? 'success-banner' : 'error-banner'}
+                      role="status"
+                      style={{ marginTop: 14, marginBottom: 0 }}
+                    >
+                      {pwdStatus === 'success' ? <CheckCircle2 size={16} /> : <AlertCircle size={16} />}
+                      <div style={{ flex: 1 }}>
+                        <span>{pwdMessage}</span>
+                        {pwdStatus === 'auth_error' && (
+                          <div style={{ marginTop: 8 }}>
+                            <button type="button" className="secondary-button" onClick={onLogin}>
+                              Zaloguj się ponownie
+                            </button>
+                          </div>
+                        )}
+                        {(pwdStatus === 'network_error' || pwdStatus === 'server_error') && (
+                          <div style={{ marginTop: 8 }}>
+                            <button type="button" className="secondary-button" onClick={() => void submitPasswordChange()}>
+                              <RefreshCw size={13} /> Spróbuj ponownie
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  <div style={{ display: 'flex', gap: 10, marginTop: 16 }}>
+                    <button
+                      type="submit"
+                      className="primary-button"
+                      disabled={pwdStatus === 'submitting' || !isPasswordFormValid}
+                    >
+                      {pwdStatus === 'submitting' ? 'Zapisywanie nowego hasła…' : 'Zapisz nowe hasło'}
+                    </button>
+                    <button
+                      type="button"
+                      className="secondary-button"
+                      disabled={pwdStatus === 'submitting'}
+                      onClick={() => {
+                        setCurrentPassword('')
+                        setNewPassword('')
+                        setConfirmPassword('')
+                        setPwdStatus('idle')
+                        setPwdMessage('')
+                        setPasswordOpen(false)
+                      }}
+                    >
+                      Anuluj
+                    </button>
+                  </div>
+                </form>
+              )}
+            </div>
+          </section>
+        )}
       </main>
     </div>
   )
@@ -940,7 +1417,15 @@ export default function Page() {
         />
       )}
       {page === 'tests' && <ExperimentsPage user={user} onNeedAuth={() => setView('auth')} />}
-      {page === 'settings' && <SettingsPage user={user} onLogout={logout} onLogin={() => setView('auth')} />}
+      {page === 'settings' && (
+        <SettingsPage
+          user={user}
+          onLogout={logout}
+          onLogin={() => setView('auth')}
+          onUserUpdated={(updated) => setUser(updated)}
+          onRefreshUser={refreshSession}
+        />
+      )}
     </div>
   )
 }

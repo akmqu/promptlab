@@ -1,6 +1,7 @@
 from collections.abc import Generator
+from datetime import datetime, timezone
 
-from sqlalchemy import create_engine, event
+from sqlalchemy import create_engine, event, inspect, text
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 from app.config import get_settings
@@ -26,6 +27,19 @@ class Base(DeclarativeBase):
     pass
 
 
+def utc_now() -> datetime:
+    """Return current UTC timestamp normalized as naive UTC for consistent DB comparisons."""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def ensure_utc_naive(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    if dt.tzinfo is not None:
+        return dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt
+
+
 def get_db() -> Generator[Session, None, None]:
     db = SessionLocal()
     try:
@@ -34,7 +48,33 @@ def get_db() -> Generator[Session, None, None]:
         db.close()
 
 
+def _migrate_users_table() -> None:
+    inspector = inspect(engine)
+    if "users" not in inspector.get_table_names():
+        return
+
+    existing_columns = {col["name"] for col in inspector.get_columns("users")}
+    ddl_statements: list[str] = []
+
+    if "email_verified" not in existing_columns:
+        ddl_statements.append("ALTER TABLE users ADD COLUMN email_verified BOOLEAN NOT NULL DEFAULT 0")
+    if "email_verified_at" not in existing_columns:
+        ddl_statements.append("ALTER TABLE users ADD COLUMN email_verified_at DATETIME NULL")
+    if "password_changed_at" not in existing_columns:
+        ddl_statements.append("ALTER TABLE users ADD COLUMN password_changed_at DATETIME NULL")
+    if "session_version" not in existing_columns:
+        ddl_statements.append("ALTER TABLE users ADD COLUMN session_version INTEGER NOT NULL DEFAULT 1")
+
+    if not ddl_statements:
+        return
+
+    with engine.begin() as conn:
+        for stmt in ddl_statements:
+            conn.execute(text(stmt))
+
+
 def init_db() -> None:
     from app import models  # noqa: F401
 
     Base.metadata.create_all(bind=engine)
+    _migrate_users_table()
