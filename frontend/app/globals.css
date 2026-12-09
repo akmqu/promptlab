@@ -32,6 +32,13 @@ button,input,textarea,select { font:inherit; } button { cursor:pointer; } .app-s
 .sidebar-backdrop { display:none; position:fixed; inset:0; background:#1c21284d; z-index:45; }
 .error-banner,.info-banner,.success-banner,.warning-banner { border-radius:6px; padding:12px 14px; margin:14px 0; font-size:13px; display:flex; align-items:flex-start; gap:10px; line-height:1.5; }
 .error-banner { background:#fdf2ef; border:1px solid #f0d0c6; color:#8a3b2a; }
+.gemini-error-toast { position:fixed; top:16px; left:50%; transform:translateX(-50%); z-index:9999; width:min(600px,calc(100vw - 32px)); display:flex; align-items:center; gap:10px; padding:12px 14px; border-radius:6px; background:#fdf2ef; border:1px solid #f0d0c6; color:#8a3b2a; box-shadow:0 4px 16px #20273326; font-size:13px; line-height:1.5; animation:gemini-toast-enter 220ms ease-out both; }
+.gemini-error-toast.is-closing { animation:gemini-toast-exit 180ms ease-in both; }
+.gemini-error-toast-close { display:inline-flex; align-items:center; justify-content:center; flex:none; margin-left:auto; padding:3px; border:0; border-radius:4px; background:transparent; color:inherit; }
+.gemini-error-toast-close:hover { background:#8a3b2a14; }
+.gemini-error-toast-close:focus-visible { outline:2px solid currentColor; outline-offset:2px; }
+@keyframes gemini-toast-enter { from { opacity:0; transform:translate(-50%,-12px); } to { opacity:1; transform:translate(-50%,0); } }
+@keyframes gemini-toast-exit { from { opacity:1; transform:translate(-50%,0); } to { opacity:0; transform:translate(-50%,-12px); } }
 .info-banner { background:#eef3f7; border:1px solid #cbd6e1; color:#344253; }
 .success-banner { background:#eef7f2; border:1px solid #bfe0ce; color:#23543d; }
 .warning-banner { background:#fffaf0; border:1px solid #f2e1b8; color:#7a5614; }
