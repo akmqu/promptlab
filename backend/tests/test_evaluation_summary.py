@@ -350,7 +350,7 @@ def test_evaluate_response_auto_builds_summary_when_omitted() -> None:
 
 
 def test_api_evaluate_and_update_invalidation_flow() -> None:
-    client = TestClient(app)
+    client = TestClient(app, headers={"X-Requested-With": "XMLHttpRequest"})
 
     reg = client.post(
         "/api/auth/register",
