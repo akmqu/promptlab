@@ -307,7 +307,7 @@ function Landing({
   notice?: string
   user: User | null
 }) {
-  const [prompt, setPrompt] = useState('Napisz ciekawy post o produktywności')
+  const [prompt, setPrompt] = useState('')
   const [category, setCategory] = useState('')
   const [categoryError, setCategoryError] = useState('')
 
