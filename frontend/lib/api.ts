@@ -139,11 +139,67 @@ export type SessionDetail = SessionSummary & {
   }[]
 }
 
+export type CompletenessStatus = 'complete' | 'partial' | 'empty'
+
+export type ComparisonStatus =
+  | 'winner'
+  | 'tie'
+  | 'incomparable'
+  | 'single_variant_only'
+  | 'no_data'
+
+export type VariantEvaluationSummary = {
+  variant_id: string
+  valid_count: number
+  total_criteria: number
+  missing_count: number
+  invalid_count: number
+  mean_score: number | null
+  display_score: string | null
+  completeness: CompletenessStatus
+  is_best: boolean
+  rank: number | null
+  evaluated_criteria: string[]
+  status_note: string | null
+}
+
+export type EvaluationSummary = {
+  scale_min: number
+  scale_max: number
+  higher_is_better: boolean
+  uses_weights: boolean
+  total_criteria: number
+  evaluated_criteria_count: number
+  comparison_status: ComparisonStatus
+  is_comparable: boolean
+  has_incomplete_data: boolean
+  has_invalid_data: boolean
+  best_variants: string[]
+  best_score: number | null
+  best_display_score: string | null
+  message: string
+  variants: VariantEvaluationSummary[]
+  warnings: string[]
+}
+
+export type ExperimentScoreRow = {
+  criterion: string
+  scores: Record<string, number | null>
+  feedback: Record<string, string>
+}
+
+export type ExperimentEvaluationResult = {
+  rows: ExperimentScoreRow[]
+  summary: EvaluationSummary
+  disclaimer: string
+}
+
 export type Experiment = {
   id: number
   title: string
   criteria: string[]
   evaluation_json: string | null
+  evaluation?: ExperimentEvaluationResult | null
   created_at: string
   updated_at: string
   versions: { id: number; label: string; content: string }[]
@@ -237,8 +293,8 @@ export const api = {
   deleteExperiment: (id: number) =>
     request<{ message: string }>(`/api/experiments/${id}`, { method: 'DELETE' }),
   evaluateExperiment: (id: number) =>
-    request<{
-      rows: { criterion: string; scores: Record<string, number>; feedback: Record<string, string> }[]
-      disclaimer: string
-    }>(`/api/experiments/${id}/evaluate`, { method: 'POST', body: '{}' }),
+    request<ExperimentEvaluationResult>(`/api/experiments/${id}/evaluate`, {
+      method: 'POST',
+      body: '{}',
+    }),
 }

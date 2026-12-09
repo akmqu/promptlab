@@ -2,15 +2,16 @@
 
 import { useEffect, useState, type FormEvent } from 'react'
 import {
-  AlertCircle, ArrowRight, BarChart3, BookOpen, Check, CheckCircle2, ChevronDown,
+  AlertCircle, ArrowRight, Award, BarChart3, BookOpen, Check, CheckCircle2, ChevronDown,
   ChevronRight, Copy, Eye, EyeOff, History, Info, KeyRound, Lightbulb, LogOut,
   Mail, Menu, Plus, RefreshCw, Search, Settings, ShieldAlert, ShieldCheck,
   Sparkles, TestTube2, Trash2, Wand2, X, Zap,
 } from 'lucide-react'
 import {
-  AnalysisResult, ApiError, EvalScore, Example, Experiment, SessionSummary,
-  User, Variant, api,
+  AnalysisResult, ApiError, EvalScore, Example, Experiment, ExperimentEvaluationResult,
+  SessionSummary, User, Variant, api,
 } from '@/lib/api'
+import { buildClientEvaluationSummary, resolveExperimentEvaluation } from '@/lib/evaluationSummary'
 
 const navItems = [
   { id: 'dashboard', label: 'Dashboard', icon: BarChart3 },
@@ -21,6 +22,12 @@ const navItems = [
 ]
 
 const CATEGORIES = ['Marketing', 'Pisanie', 'Programowanie', 'Edukacja', 'Produktywność', 'Tłumaczenie', 'Prezentacje', 'Planowanie', 'Inne']
+
+const VARIANT_STYLE_HINTS: Record<string, string> = {
+  V1: 'Wariant V1',
+  V2: 'Wariant V2',
+  V3: 'Wariant V3',
+}
 
 type OpStatus = 'idle' | 'submitting' | 'success' | 'validation_error' | 'auth_error' | 'server_error' | 'network_error'
 type ExperimentSeed = { title: string; v1: string; v2: string; v3: string; activeSlot: 'V1' | 'V2' | 'V3' }
@@ -71,6 +78,13 @@ function evaluatePasswordRules(password: string, confirmPassword: string, curren
     notSameAsEmail: !email || password.trim().toLowerCase() !== email.trim().toLowerCase(),
     matchesConfirm: password.length > 0 && password === confirmPassword,
   }
+}
+
+function computeSimpleMean(values: number[]): string | null {
+  const valid = values.filter((v) => typeof v === 'number' && Number.isFinite(v))
+  if (valid.length === 0) return null
+  const sum = valid.reduce((acc, item) => acc + item, 0)
+  return (sum / valid.length).toFixed(1)
 }
 
 function Sidebar({
@@ -548,6 +562,9 @@ function Dashboard({
     return items
   }, []).join(' · ') || ''
 
+  const originalMean = scores ? computeSimpleMean(scores.map((s) => s.original)) : null
+  const improvedMean = scores ? computeSimpleMean(scores.map((s) => s.improved)) : null
+
   return (
     <div className="page-wrap">
       <header className="topbar">
@@ -690,20 +707,20 @@ function Dashboard({
                 <div className="active-prompt-comparison-card">
                   <span className="compare-label">ORYGINALNY PROMPT</span>
                   <div className="active-prompt-content">{prompt}</div>
-                  {scores && scores.length > 0 && (
+                  {originalMean !== null && (
                     <div className="active-prompt-score">
                       <span>Ocena oryginału</span>
-                      <strong>{(scores.reduce((sum, score) => sum + score.original, 0) / scores.length).toFixed(1)} / 10</strong>
+                      <strong>{originalMean} / 10</strong>
                     </div>
                   )}
                 </div>
                 <div className="active-prompt-comparison-card">
                   <span className="compare-label">{isModified ? 'ZMODYFIKOWANY PROMPT' : selected.name.toUpperCase()}</span>
                   <div className="active-prompt-content">{selected.content}</div>
-                  {scores && scores.length > 0 && (
+                  {improvedMean !== null && (
                     <div className="active-prompt-score">
                       <span>Ocena aktywnego promptu</span>
-                      <strong>{(scores.reduce((sum, score) => sum + score.improved, 0) / scores.length).toFixed(1)} / 10</strong>
+                      <strong>{improvedMean} / 10</strong>
                     </div>
                   )}
                 </div>
@@ -883,8 +900,8 @@ function ExperimentsPage({ user, onNeedAuth, seed }: { user: User | null; onNeed
   const [v2, setV2] = useState(seed?.v2 || '')
   const [v3, setV3] = useState(seed?.v3 || '')
   const [active, setActive] = useState<Experiment | null>(null)
-  const [rows, setRows] = useState<{ criterion: string; scores: Record<string, number>; feedback: Record<string, string> }[] | null>(null)
-  const [disclaimer, setDisclaimer] = useState('')
+  const [evaluationResult, setEvaluationResult] = useState<ExperimentEvaluationResult | null>(null)
+  const [staleAfterEdit, setStaleAfterEdit] = useState(false)
   const [error, setError] = useState('')
   const [loading, setLoading] = useState('')
 
@@ -912,6 +929,17 @@ function ExperimentsPage({ user, onNeedAuth, seed }: { user: User | null; onNeed
     )
   }
 
+  const handleVersionChange = (setter: (value: string) => void, nextValue: string) => {
+    setter(nextValue)
+    if (evaluationResult !== null) {
+      setEvaluationResult(null)
+      setStaleAfterEdit(true)
+    }
+    if (active !== null) {
+      setActive(null)
+    }
+  }
+
   const create = async () => {
     setLoading('create')
     setError('')
@@ -927,7 +955,8 @@ function ExperimentsPage({ user, onNeedAuth, seed }: { user: User | null; onNeed
         versions,
       })
       setActive(exp)
-      setRows(null)
+      setEvaluationResult(null)
+      setStaleAfterEdit(false)
       load()
     } catch (e) {
       setError(errMsg(e))
@@ -940,17 +969,51 @@ function ExperimentsPage({ user, onNeedAuth, seed }: { user: User | null; onNeed
     if (!active) return
     setLoading('eval')
     setError('')
+    setEvaluationResult(null)
+    setStaleAfterEdit(false)
     try {
       const result = await api.evaluateExperiment(active.id)
-      setRows(result.rows)
-      setDisclaimer(result.disclaimer)
+      const normalizedSummary =
+        result.summary ??
+        buildClientEvaluationSummary(result.rows, {
+          expectedVariants: active.versions.map((v) => v.label),
+          expectedCriteria: active.criteria,
+        })
+      setEvaluationResult({
+        rows: result.rows,
+        summary: normalizedSummary,
+        disclaimer: result.disclaimer,
+      })
       load()
     } catch (e) {
+      setEvaluationResult(null)
       setError(errMsg(e))
     } finally {
       setLoading('')
     }
   }
+
+  const variantStyleSubtitle: Record<string, string> = seed
+    ? {
+        V1: 'Krótki',
+        V2: 'Rozbudowany',
+        V3: 'Krok po kroku',
+      }
+    : VARIANT_STYLE_HINTS
+
+  const summary = evaluationResult?.summary ?? null
+  const rows = evaluationResult?.rows ?? null
+  const tableVariantIds =
+    summary && summary.variants.length > 0
+      ? summary.variants.map((v) => v.variant_id)
+      : ['V1', 'V2', 'V3']
+
+  const summaryBannerClass =
+    summary?.comparison_status === 'winner' || summary?.comparison_status === 'tie'
+      ? 'success-banner'
+      : summary?.comparison_status === 'incomparable'
+        ? 'warning-banner'
+        : 'info-banner'
 
   return (
     <div className="page-wrap">
@@ -977,12 +1040,12 @@ function ExperimentsPage({ user, onNeedAuth, seed }: { user: User | null; onNeed
                 <label className="experiment-field" key={label}>
                   <span className="experiment-version-label">
                     <strong>{label}</strong>
-                    <small>Treść wersji promptu</small>
+                    <small>{seed ? variantStyleSubtitle[label] : 'Treść wersji promptu'}</small>
                   </span>
                   <textarea
                     className="form-control experiment-textarea"
                     value={val}
-                    onChange={(e) => setVal(e.target.value)}
+                    onChange={(e) => handleVersionChange(setVal, e.target.value)}
                     aria-label={`${label} — treść promptu`}
                   />
                 </label>
@@ -996,25 +1059,189 @@ function ExperimentsPage({ user, onNeedAuth, seed }: { user: User | null; onNeed
             </div>
             <div className="experiment-action-buttons">
               <button className="secondary-button" onClick={create} disabled={!!loading}>Zapisz</button>
-              <button className="primary-button" onClick={runEval} disabled={!active || !!loading}>{loading === 'eval' ? 'Oceniam…' : 'Uruchom ocenę'}</button>
+              <button className="primary-button" onClick={runEval} disabled={!active || !!loading}>
+                {loading === 'eval' ? 'Oceniam…' : 'Uruchom ocenę'}
+              </button>
             </div>
           </div>
 
-          {rows && (
+          {staleAfterEdit && !evaluationResult && loading !== 'eval' && (
+            <div className="info-banner" role="status">
+              Treść wariantów została zmieniona — poprzednie podsumowanie nie jest już aktualne. Zapisz zestaw i uruchom ocenę ponownie.
+            </div>
+          )}
+
+          {loading === 'eval' && (
+            <div className="info-banner" role="status">
+              Trwa ewaluacja wariantów według wszystkich kryteriów…
+            </div>
+          )}
+
+          {evaluationResult && rows && summary && loading !== 'eval' && (
             <div className="test-box">
               <div className="test-tabs"><button className="selected">Porównanie wersji</button></div>
-              <div className="info-banner" style={{ margin: 16 }}>{disclaimer}</div>
+
+              <div className="eval-summary-panel" aria-label="Podsumowanie wyników ewaluacji">
+                <div className="section-head compact" style={{ marginBottom: 10 }}>
+                  <div>
+                    <span className="eyebrow">02 / PODSUMOWANIE EWALUACJI</span>
+                    <h2>Wynik porównania wariantów</h2>
+                  </div>
+                  <span className="status">
+                    Skala {summary.scale_min}–{summary.scale_max} · wyższa = lepsza · średnia bez wag
+                  </span>
+                </div>
+
+                <div className={summaryBannerClass} role="status" style={{ marginTop: 0 }}>
+                  {summary.comparison_status === 'winner' || summary.comparison_status === 'tie' ? (
+                    <Award size={18} style={{ flex: 'none', marginTop: 1 }} />
+                  ) : summary.comparison_status === 'incomparable' ? (
+                    <AlertCircle size={18} style={{ flex: 'none', marginTop: 1 }} />
+                  ) : (
+                    <Info size={18} style={{ flex: 'none', marginTop: 1 }} />
+                  )}
+                  <div>
+                    <strong>
+                      {summary.comparison_status === 'winner'
+                        ? 'Rozstrzygnięcie porównania'
+                        : summary.comparison_status === 'tie'
+                          ? 'Remis (ex aequo)'
+                          : summary.comparison_status === 'incomparable'
+                            ? 'Wyniki nieporównywalne'
+                            : summary.comparison_status === 'single_variant_only'
+                              ? 'Oceniono pojedynczy wariant'
+                              : 'Brak danych do podsumowania'}
+                    </strong>
+                    <div>{summary.message}</div>
+                  </div>
+                </div>
+
+                {summary.warnings.length > 0 && (
+                  <div className="warning-banner" role="note" style={{ marginTop: 10 }}>
+                    <AlertCircle size={16} style={{ flex: 'none', marginTop: 2 }} />
+                    <div>
+                      <strong>Uwagi dotyczące kompletności i jakości danych:</strong>
+                      <ul className="eval-warnings-list">
+                        {summary.warnings.map((warning) => (
+                          <li key={warning}>{warning}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  </div>
+                )}
+
+                <div className="eval-summary-grid">
+                  {summary.variants.map((variantSummary) => {
+                    const isHighlighted =
+                      variantSummary.is_best &&
+                      (summary.comparison_status === 'winner' ||
+                        summary.comparison_status === 'tie')
+                    const badgeLabel =
+                      summary.comparison_status === 'tie'
+                        ? 'Najlepszy wariant · Remis'
+                        : 'Najlepszy wariant'
+                    const completenessLabel =
+                      variantSummary.completeness === 'complete'
+                        ? 'Kompletna'
+                        : variantSummary.completeness === 'partial'
+                          ? 'Niekompletna'
+                          : 'Brak ocen'
+
+                    return (
+                      <article
+                        key={variantSummary.variant_id}
+                        className={`eval-variant-card ${isHighlighted ? 'is-winner' : ''}`}
+                      >
+                        <div className="eval-variant-header">
+                          <div>
+                            <div className="eval-variant-title">
+                              {variantSummary.variant_id}
+                              {seed && variantStyleSubtitle[variantSummary.variant_id]
+                                ? ` · ${variantStyleSubtitle[variantSummary.variant_id]}`
+                                : ''}
+                            </div>
+                          </div>
+                          {isHighlighted ? (
+                            <span className="eval-winner-badge">
+                              <Award size={12} /> {badgeLabel}
+                            </span>
+                          ) : variantSummary.rank !== null ? (
+                            <span className="status">Miejsce #{variantSummary.rank}</span>
+                          ) : null}
+                        </div>
+
+                        {variantSummary.display_score !== null ? (
+                          <div className="eval-score-main">
+                            <strong>{variantSummary.display_score}</strong>
+                            <span>/ {summary.scale_max}</span>
+                          </div>
+                        ) : (
+                          <div className="eval-score-empty">
+                            Brak wystarczających danych do obliczenia średniej
+                          </div>
+                        )}
+
+                        <div className="eval-meta-row">
+                          <span>
+                            Oceny uwzględnione: <strong>{variantSummary.valid_count}/{variantSummary.total_criteria}</strong>
+                          </span>
+                          <span className={`eval-completeness-badge ${variantSummary.completeness}`}>
+                            {completenessLabel}
+                          </span>
+                        </div>
+
+                        {variantSummary.status_note && (
+                          <p className="eval-status-note">{variantSummary.status_note}</p>
+                        )}
+                      </article>
+                    )
+                  })}
+                </div>
+              </div>
+
+              <div className="info-banner" style={{ margin: '0 16px 12px' }}>{evaluationResult.disclaimer}</div>
+
               <div className="test-table">
-                <div className="test-header"><span>KRYTERIUM</span><b>V1</b><b>V2</b><b>V3</b></div>
+                <div
+                  className="test-header"
+                  style={{
+                    gridTemplateColumns: `minmax(180px, 1.6fr) repeat(${tableVariantIds.length}, minmax(80px, 1fr))`,
+                  }}
+                >
+                  <span>KRYTERIUM</span>
+                  {tableVariantIds.map((vid) => (
+                    <b key={vid}>{vid}</b>
+                  ))}
+                </div>
                 {rows.map((r) => {
-                  const vals = ['V1', 'V2', 'V3'].map((k) => r.scores[k])
-                  const best = Math.max(...vals.filter((n) => typeof n === 'number'))
+                  const validRowScores = tableVariantIds
+                    .map((k) => r.scores[k])
+                    .filter((n): n is number => typeof n === 'number' && Number.isFinite(n))
+                  const best = validRowScores.length > 0 ? Math.max(...validRowScores) : null
                   return (
-                    <div className="test-row" key={r.criterion}>
+                    <div
+                      className="test-row"
+                      key={r.criterion}
+                      style={{
+                        gridTemplateColumns: `minmax(180px, 1.6fr) repeat(${tableVariantIds.length}, minmax(80px, 1fr))`,
+                      }}
+                    >
                       <span>{r.criterion}</span>
-                      {['V1', 'V2', 'V3'].map((k) => (
-                        <span key={k} className={r.scores[k] === best ? 'best' : ''}>{r.scores[k] ?? '—'}</span>
-                      ))}
+                      {tableVariantIds.map((k) => {
+                        const val = r.scores[k]
+                        const isValid = typeof val === 'number' && Number.isFinite(val)
+                        const isRowBest = isValid && best !== null && val === best
+                        const note = r.feedback?.[k]
+                        return (
+                          <span
+                            key={k}
+                            className={isRowBest ? 'best' : ''}
+                            title={note || (isValid ? undefined : 'Brak oceny')}
+                          >
+                            {isValid ? val : '—'}
+                          </span>
+                        )
+                      })}
                     </div>
                   )
                 })}
@@ -1036,10 +1263,29 @@ function ExperimentsPage({ user, onNeedAuth, seed }: { user: User | null; onNeed
                 setV1(item.versions.find((v) => v.label === 'V1')?.content || '')
                 setV2(item.versions.find((v) => v.label === 'V2')?.content || '')
                 setV3(item.versions.find((v) => v.label === 'V3')?.content || '')
-                setRows(item.evaluation_json ? JSON.parse(item.evaluation_json).rows : null)
-                setDisclaimer(item.evaluation_json ? JSON.parse(item.evaluation_json).disclaimer : '')
+                setEvaluationResult(resolveExperimentEvaluation(item))
+                setStaleAfterEdit(false)
+                setError('')
               }}>Otwórz</button>
-              <button className="icon-button" onClick={async () => { await api.deleteExperiment(item.id); load() }} aria-label="Usuń"><Trash2 size={16} /></button>
+              <button
+                className="icon-button"
+                onClick={async () => {
+                  try {
+                    await api.deleteExperiment(item.id)
+                    if (active?.id === item.id) {
+                      setActive(null)
+                      setEvaluationResult(null)
+                      setStaleAfterEdit(false)
+                    }
+                    load()
+                  } catch (e) {
+                    setError(errMsg(e))
+                  }
+                }}
+                aria-label="Usuń"
+              >
+                <Trash2 size={16} />
+              </button>
             </div>
           ))}
         </div>

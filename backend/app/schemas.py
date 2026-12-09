@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, EmailStr, Field, field_validator, model_validator
 
 from app.security import validate_password_policy
+from app.services.evaluation_summary import build_evaluation_summary, validate_score_value
 
 
 class MessageOut(BaseModel):
@@ -274,11 +276,103 @@ class ExperimentVersionOut(BaseModel):
     model_config = {"from_attributes": True}
 
 
+class ExperimentScoreRow(BaseModel):
+    criterion: str
+    scores: dict[str, float | None] = Field(default_factory=dict)
+    feedback: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("scores", mode="before")
+    @classmethod
+    def sanitize_scores(cls, value: Any) -> dict[str, float | None]:
+        if not isinstance(value, Mapping):
+            raise ValueError("Pole scores musi być obiektem mapującym wariant na ocenę.")
+        cleaned: dict[str, float | None] = {}
+        for key, raw_val in value.items():
+            if not isinstance(key, str) or not key.strip():
+                continue
+            validation = validate_score_value(raw_val)
+            if validation.kind == "valid" and validation.value is not None:
+                cleaned[key.strip()] = float(validation.value)
+            else:
+                cleaned[key.strip()] = None
+        return cleaned
+
+    @field_validator("feedback", mode="before")
+    @classmethod
+    def sanitize_feedback(cls, value: Any) -> dict[str, str]:
+        if value is None:
+            return {}
+        if not isinstance(value, Mapping):
+            raise ValueError("Pole feedback musi być obiektem tekstowym.")
+        cleaned: dict[str, str] = {}
+        for key, raw_val in value.items():
+            if isinstance(key, str) and key.strip() and isinstance(raw_val, str):
+                cleaned[key.strip()] = raw_val
+        return cleaned
+
+
+class VariantEvaluationSummaryOut(BaseModel):
+    variant_id: str
+    valid_count: int
+    total_criteria: int
+    missing_count: int
+    invalid_count: int
+    mean_score: float | None = None
+    display_score: str | None = None
+    completeness: Literal["complete", "partial", "empty"]
+    is_best: bool
+    rank: int | None = None
+    evaluated_criteria: list[str] = Field(default_factory=list)
+    status_note: str | None = None
+
+
+class EvaluationSummaryOut(BaseModel):
+    scale_min: float
+    scale_max: float
+    higher_is_better: bool
+    uses_weights: bool
+    total_criteria: int
+    evaluated_criteria_count: int
+    comparison_status: Literal[
+        "winner",
+        "tie",
+        "incomparable",
+        "single_variant_only",
+        "no_data",
+    ]
+    is_comparable: bool
+    has_incomplete_data: bool
+    has_invalid_data: bool
+    best_variants: list[str] = Field(default_factory=list)
+    best_score: float | None = None
+    best_display_score: str | None = None
+    message: str
+    variants: list[VariantEvaluationSummaryOut] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+
+
+class ExperimentEvaluateResponse(BaseModel):
+    rows: list[ExperimentScoreRow]
+    summary: EvaluationSummaryOut | None = None
+    disclaimer: str = (
+        "Oceny są szacunkami modelu AI i mogą się różnić między uruchomieniami. "
+        "Nie stanowią dowodu statystycznej przewagi."
+    )
+
+    @model_validator(mode="after")
+    def ensure_summary(self) -> ExperimentEvaluateResponse:
+        if self.summary is None:
+            computed = build_evaluation_summary(self.rows)
+            self.summary = EvaluationSummaryOut.model_validate(computed.to_dict())
+        return self
+
+
 class ExperimentOut(BaseModel):
     id: int
     title: str
     criteria: list[str]
     evaluation_json: str | None
+    evaluation: ExperimentEvaluateResponse | None = None
     created_at: datetime
     updated_at: datetime
     versions: list[ExperimentVersionOut]
@@ -286,17 +380,3 @@ class ExperimentOut(BaseModel):
 
 class ExperimentEvaluateRequest(BaseModel):
     criteria: list[str] | None = Field(default=None, max_length=8)
-
-
-class ExperimentScoreRow(BaseModel):
-    criterion: str
-    scores: dict[str, float]
-    feedback: dict[str, str]
-
-
-class ExperimentEvaluateResponse(BaseModel):
-    rows: list[ExperimentScoreRow]
-    disclaimer: str = (
-        "Oceny są szacunkami modelu AI i mogą się różnić między uruchomieniami. "
-        "Nie stanowią dowodu statystycznej przewagi."
-    )
