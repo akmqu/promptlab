@@ -308,7 +308,17 @@ function Landing({
   user: User | null
 }) {
   const [prompt, setPrompt] = useState('Napisz ciekawy post o produktywności')
-  const [category, setCategory] = useState('Marketing')
+  const [category, setCategory] = useState('')
+  const [categoryError, setCategoryError] = useState('')
+
+  const startWithPrompt = () => {
+    if (!CATEGORIES.includes(category)) {
+      setCategoryError('Wybierz kategorię przed przejściem do następnego kroku.')
+      return
+    }
+    setCategoryError('')
+    onEnter({ prompt, category })
+  }
 
   return (
     <div className="landing">
@@ -345,13 +355,22 @@ function Landing({
           </div>
           <textarea value={prompt} onChange={(e) => setPrompt(e.target.value)} aria-label="Szkic promptu" />
           <div className="landing-editor-foot">
-            <select value={category} onChange={(e) => setCategory(e.target.value)}>
+            <select
+              value={category}
+              required
+              aria-label="Kategoria promptu"
+              aria-invalid={Boolean(categoryError)}
+              aria-describedby={categoryError ? 'landing-category-error' : undefined}
+              onChange={(e) => { setCategory(e.target.value); setCategoryError('') }}
+            >
+              <option value="">Wybierz kategorię</option>
               {CATEGORIES.map((c) => <option key={c}>{c}</option>)}
             </select>
-            <button className="primary-button" onClick={() => onEnter({ prompt, category })}>
+            <button className="primary-button" onClick={startWithPrompt}>
               Ulepsz prompt <Wand2 size={15} />
             </button>
           </div>
+          {categoryError && <div id="landing-category-error" className="error-banner" role="alert">{categoryError}</div>}
         </div>
         <div className="info-banner" style={{ maxWidth: 690, margin: '16px auto 0', textAlign: 'left' }}>
           W trybie gościa możesz przejść pełny workflow. Historia i eksperymenty zapisują się dopiero po zalogowaniu.
@@ -404,7 +423,7 @@ function Dashboard({
     || savedVariants[0]
     || null
   const [prompt, setPrompt] = useState(restoredSession?.original_prompt || seed?.prompt || '')
-  const [category, setCategory] = useState(restoredSession?.category || seed?.category || 'Marketing')
+  const [category, setCategory] = useState(restoredSession?.category || seed?.category || '')
   const [context, setContext] = useState(restoredSession?.context || '')
   const [analysis, setAnalysis] = useState<AnalysisResult | null>(savedAnalysis)
   const [answers, setAnswers] = useState<string[]>(savedAnswers?.map((answer) => answer.answer) || [])
@@ -422,6 +441,10 @@ function Dashboard({
   const [sessionId, setSessionId] = useState<number | null>(restoredSession?.id || null)
 
   const analyze = async () => {
+    if (!CATEGORIES.includes(category)) {
+      setError('Wybierz kategorię przed przejściem do następnego kroku.')
+      return
+    }
     if (!prompt.trim()) return
     setLoading('analyze')
     setError('')
@@ -445,6 +468,10 @@ function Dashboard({
   }
 
   const generate = async (skip = false) => {
+    if (!CATEGORIES.includes(category)) {
+      setError('Wybierz kategorię przed przejściem do następnego kroku.')
+      return
+    }
     if (!analysis) return
     setLoading('generate')
     setError('')
@@ -610,7 +637,13 @@ function Dashboard({
           />
           <div className="editor-options">
             <label>Kategoria
-              <select value={category} onChange={(e) => setCategory(e.target.value)}>
+              <select
+                value={category}
+                required
+                aria-invalid={Boolean(error && !CATEGORIES.includes(category))}
+                onChange={(e) => { setCategory(e.target.value); setError('') }}
+              >
+                <option value="">Wybierz kategorię</option>
                 {CATEGORIES.map((c) => <option key={c}>{c}</option>)}
               </select>
             </label>
