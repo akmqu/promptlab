@@ -8,8 +8,8 @@ import {
   Sparkles, TestTube2, Trash2, Wand2, X, Zap,
 } from 'lucide-react'
 import {
-  AnalysisResult, ApiError, EvalScore, Example, Experiment, ExperimentEvaluationResult,
-  SessionSummary, User, Variant, api,
+  AnalysisResult, ApiError, EvalScore, Example, Experiment, SessionDetail, SessionSummary,
+  User, Variant, api,
 } from '@/lib/api'
 import { buildClientEvaluationSummary, resolveExperimentEvaluation } from '@/lib/evaluationSummary'
 
@@ -22,6 +22,7 @@ const navItems = [
 ]
 
 const CATEGORIES = ['Marketing', 'Pisanie', 'Programowanie', 'Edukacja', 'Produktywność', 'Tłumaczenie', 'Prezentacje', 'Planowanie', 'Inne']
+const GEMINI_UNAVAILABLE_MESSAGE = 'Gemini jest chwilowo niedostępne. Spróbuj ponownie później.'
 
 const VARIANT_STYLE_HINTS: Record<string, string> = {
   V1: 'Wariant V1',
@@ -48,6 +49,50 @@ function errMsg(e: unknown) {
   if (e instanceof ApiError) return e.message
   if (e instanceof Error) return e.message
   return 'Nieoczekiwany błąd'
+}
+
+function parseSavedJson<T>(value: string | null): T | null {
+  if (!value) return null
+  try {
+    return JSON.parse(value) as T
+  } catch {
+    return null
+  }
+}
+
+function isVariantStyle(style: string): style is Variant['style'] {
+  return style === 'krotki' || style === 'rozbudowany' || style === 'krok_po_kroku'
+}
+
+function hasVariantStyle(
+  variant: SessionDetail['variants'][number],
+): variant is SessionDetail['variants'][number] & { style: Variant['style'] } {
+  return isVariantStyle(variant.style)
+}
+
+function GeminiErrorToast({ onClose }: { onClose: () => void }) {
+  const [isClosing, setIsClosing] = useState(false)
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => setIsClosing(true), 6000)
+    return () => window.clearTimeout(timer)
+  }, [])
+
+  useEffect(() => {
+    if (!isClosing) return
+    const timer = window.setTimeout(onClose, 180)
+    return () => window.clearTimeout(timer)
+  }, [isClosing, onClose])
+
+  return (
+    <div className={`gemini-error-toast${isClosing ? ' is-closing' : ''}`} role="alert">
+      <AlertCircle size={17} aria-hidden="true" />
+      <span>{GEMINI_UNAVAILABLE_MESSAGE}</span>
+      <button type="button" className="gemini-error-toast-close" onClick={() => setIsClosing(true)} aria-label="Zamknij powiadomienie">
+        <X size={17} />
+      </button>
+    </div>
+  )
 }
 
 function classifyApiError(e: unknown): { status: OpStatus; message: string } {
@@ -302,8 +347,18 @@ function Landing({
   notice?: string
   user: User | null
 }) {
-  const [prompt, setPrompt] = useState('Napisz ciekawy post o produktywności')
-  const [category, setCategory] = useState('Marketing')
+  const [prompt, setPrompt] = useState('')
+  const [category, setCategory] = useState('')
+  const [categoryError, setCategoryError] = useState('')
+
+  const startWithPrompt = () => {
+    if (!CATEGORIES.includes(category)) {
+      setCategoryError('Wybierz kategorię przed przejściem do następnego kroku.')
+      return
+    }
+    setCategoryError('')
+    onEnter({ prompt, category })
+  }
 
   return (
     <div className="landing">
@@ -340,13 +395,22 @@ function Landing({
           </div>
           <textarea value={prompt} onChange={(e) => setPrompt(e.target.value)} aria-label="Szkic promptu" />
           <div className="landing-editor-foot">
-            <select value={category} onChange={(e) => setCategory(e.target.value)}>
+            <select
+              value={category}
+              required
+              aria-label="Kategoria promptu"
+              aria-invalid={Boolean(categoryError)}
+              aria-describedby={categoryError ? 'landing-category-error' : undefined}
+              onChange={(e) => { setCategory(e.target.value); setCategoryError('') }}
+            >
+              <option value="">Wybierz kategorię</option>
               {CATEGORIES.map((c) => <option key={c}>{c}</option>)}
             </select>
-            <button className="primary-button" onClick={() => onEnter({ prompt, category })}>
+            <button className="primary-button" onClick={startWithPrompt}>
               Ulepsz prompt <Wand2 size={15} />
             </button>
           </div>
+          {categoryError && <div id="landing-category-error" className="error-banner" role="alert">{categoryError}</div>}
         </div>
         <div className="info-banner" style={{ maxWidth: 690, margin: '16px auto 0', textAlign: 'left' }}>
           W trybie gościa możesz przejść pełny workflow. Historia i eksperymenty zapisują się dopiero po zalogowaniu.
@@ -378,33 +442,49 @@ function Landing({
 }
 
 function Dashboard({
-  user, seed, onNeedAuth, onTestPrompt, onHome,
+  user, seed, restoredSession, onNeedAuth, onTestPrompt, onHome,
 }: {
   user: User | null
   seed?: { prompt: string; category: string } | null
+  restoredSession?: SessionDetail | null
   onNeedAuth: () => void
   onTestPrompt: (variants: Variant[], activeVariant: Variant) => void
   onHome: () => void
 }) {
-  const [prompt, setPrompt] = useState(seed?.prompt || '')
-  const [category, setCategory] = useState(seed?.category || 'Marketing')
-  const [context, setContext] = useState('')
-  const [analysis, setAnalysis] = useState<AnalysisResult | null>(null)
-  const [answers, setAnswers] = useState<string[]>([])
+  const savedAnalysis = parseSavedJson<AnalysisResult>(restoredSession?.analysis_json || null)
+  const savedAnswers = parseSavedJson<{ question: string; answer: string }[]>(restoredSession?.clarifying_json || null)
+  const savedEvaluation = parseSavedJson<{ scores: EvalScore[]; disclaimer?: string }>(restoredSession?.evaluation_json || null)
+  const savedVariants: Variant[] = (restoredSession?.variants || [])
+    .filter(hasVariantStyle)
+    .map(({ id, ...variant }) => variant)
+  const selectedStyle = restoredSession?.variants.find((variant) => variant.id === restoredSession?.selected_variant_id)?.style
+  const initialSelected = savedVariants.find((variant) => variant.style === selectedStyle)
+    || savedVariants[1]
+    || savedVariants[0]
+    || null
+  const [prompt, setPrompt] = useState(restoredSession?.original_prompt || seed?.prompt || '')
+  const [category, setCategory] = useState(restoredSession?.category || seed?.category || '')
+  const [context, setContext] = useState(restoredSession?.context || '')
+  const [analysis, setAnalysis] = useState<AnalysisResult | null>(savedAnalysis)
+  const [answers, setAnswers] = useState<string[]>(savedAnswers?.map((answer) => answer.answer) || [])
   const [skippedQuestions, setSkippedQuestions] = useState(false)
-  const [variants, setVariants] = useState<Variant[]>([])
-  const [selected, setSelected] = useState<Variant | null>(null)
+  const [variants, setVariants] = useState<Variant[]>(savedVariants)
+  const [selected, setSelected] = useState<Variant | null>(initialSelected)
   const [modifiedStyles, setModifiedStyles] = useState<Set<Variant['style']>>(new Set())
-  const [showComparison, setShowComparison] = useState(false)
+  const [showComparison, setShowComparison] = useState(Boolean(savedEvaluation?.scores?.length))
   const [copiedSelected, setCopiedSelected] = useState(false)
-  const [scores, setScores] = useState<EvalScore[] | null>(null)
-  const [evaluatedPrompt, setEvaluatedPrompt] = useState<string | null>(null)
-  const [disclaimer, setDisclaimer] = useState('')
+  const [scores, setScores] = useState<EvalScore[] | null>(savedEvaluation?.scores || null)
+  const [evaluatedPrompt, setEvaluatedPrompt] = useState<string | null>(savedEvaluation?.scores?.length ? initialSelected?.content || null : null)
+  const [disclaimer, setDisclaimer] = useState(savedEvaluation?.disclaimer || '')
   const [loading, setLoading] = useState('')
   const [error, setError] = useState('')
-  const [sessionId, setSessionId] = useState<number | null>(null)
+  const [sessionId, setSessionId] = useState<number | null>(restoredSession?.id || null)
 
   const analyze = async () => {
+    if (!CATEGORIES.includes(category)) {
+      setError('Wybierz kategorię przed przejściem do następnego kroku.')
+      return
+    }
     if (!prompt.trim()) return
     setLoading('analyze')
     setError('')
@@ -428,6 +508,10 @@ function Dashboard({
   }
 
   const generate = async (skip = false) => {
+    if (!CATEGORIES.includes(category)) {
+      setError('Wybierz kategorię przed przejściem do następnego kroku.')
+      return
+    }
     if (!analysis) return
     setLoading('generate')
     setError('')
@@ -567,6 +651,7 @@ function Dashboard({
 
   return (
     <div className="page-wrap">
+      {error === GEMINI_UNAVAILABLE_MESSAGE && <GeminiErrorToast onClose={() => setError('')} />}
       <header className="topbar">
         <div className="breadcrumbs"><button type="button" className="breadcrumb-home" onClick={onHome}>PromptLab</button><ChevronRight size={14} /><strong>Dashboard</strong></div>
         {!user && <button className="text-button" onClick={onNeedAuth}>Zaloguj, aby zapisać historię <ArrowRight size={14} /></button>}
@@ -596,7 +681,13 @@ function Dashboard({
           />
           <div className="editor-options">
             <label>Kategoria
-              <select value={category} onChange={(e) => setCategory(e.target.value)}>
+              <select
+                value={category}
+                required
+                aria-invalid={Boolean(error && !CATEGORIES.includes(category))}
+                onChange={(e) => { setCategory(e.target.value); setError('') }}
+              >
+                <option value="">Wybierz kategorię</option>
                 {CATEGORIES.map((c) => <option key={c}>{c}</option>)}
               </select>
             </label>
@@ -610,7 +701,7 @@ function Dashboard({
           </button>
         </section>
 
-        {error && <div className="error-banner">{error}</div>}
+        {error && error !== GEMINI_UNAVAILABLE_MESSAGE && <div className="error-banner">{error}</div>}
 
         {analysis && (
           <>
@@ -829,10 +920,11 @@ function ExamplesPage({ onUse }: { onUse: (prompt: string, category: string) => 
   )
 }
 
-function HistoryPage({ user, onOpen, onNeedAuth }: { user: User | null; onOpen: (prompt: string, category: string) => void; onNeedAuth: () => void }) {
+function HistoryPage({ user, onOpen, onNeedAuth }: { user: User | null; onOpen: (session: SessionDetail) => void; onNeedAuth: () => void }) {
   const [items, setItems] = useState<SessionSummary[]>([])
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
+  const [openingId, setOpeningId] = useState<number | null>(null)
 
   const load = () => {
     if (!user) return
@@ -853,6 +945,22 @@ function HistoryPage({ user, onOpen, onNeedAuth }: { user: User | null; onOpen: 
 
   useEffect(load, [user])
 
+  const openSession = async (id: number) => {
+    setOpeningId(id)
+    setError('')
+    try {
+      onOpen(await api.getHistory(id))
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 401) {
+        onNeedAuth()
+        return
+      }
+      setError(`Nie udało się otworzyć zapisanej sesji: ${errMsg(e)}`)
+    } finally {
+      setOpeningId(null)
+    }
+  }
+
   if (!user) {
     return (
       <div className="page-wrap">
@@ -872,7 +980,7 @@ function HistoryPage({ user, onOpen, onNeedAuth }: { user: User | null; onOpen: 
       <header className="topbar"><div className="breadcrumbs"><span>PromptLab</span><ChevronRight size={14} /><strong>Historia</strong></div></header>
       <main className="subpage">
         <div className="page-intro"><div><span className="eyebrow">WORKSPACE</span><h1>Historia promptów</h1><p>Wróć do swoich poprzednich sesji.</p></div></div>
-        {error && <div className="error-banner">{error}</div>}
+        {error && <div className="error-banner" role="alert">{error}</div>}
         {loading && <p className="loading-inline">Ładowanie…</p>}
         {!loading && items.length === 0 && <div className="empty-state">Brak zapisanych sesji.</div>}
         <div className="library">
@@ -883,7 +991,9 @@ function HistoryPage({ user, onOpen, onNeedAuth }: { user: User | null; onOpen: 
                 <div><strong>{item.title}</strong>{item.category && <span className="category">{item.category}</span>}</div>
                 <p>{new Date(item.created_at).toLocaleString('pl-PL')} — {item.original_prompt}</p>
               </div>
-              <button className="secondary-button" onClick={() => onOpen(item.original_prompt, item.category || 'Inne')}>Otwórz</button>
+              <button className="secondary-button" onClick={() => void openSession(item.id)} disabled={openingId !== null}>
+                {openingId === item.id ? 'Otwieranie…' : 'Otwórz'}
+              </button>
               <button className="icon-button" aria-label="Usuń" onClick={async () => { await api.deleteHistory(item.id); load() }}><Trash2 size={16} /></button>
             </div>
           ))}
@@ -1871,6 +1981,7 @@ export default function Page() {
   const [sidebarOpen, setSidebarOpen] = useState(false)
   const [user, setUser] = useState<User | null>(null)
   const [seed, setSeed] = useState<{ prompt: string; category: string } | null>(null)
+  const [restoredSession, setRestoredSession] = useState<SessionDetail | null>(null)
   const [testSeed, setTestSeed] = useState<ExperimentSeed | null>(null)
   const [bootstrapped, setBootstrapped] = useState(false)
   const [accountDeleteNotice, setAccountDeleteNotice] = useState('')
@@ -1928,6 +2039,7 @@ export default function Page() {
   const returnToLanding = () => {
     setPage('dashboard')
     setTestSeed(null)
+    setRestoredSession(null)
     setSidebarOpen(false)
     setView('landing')
   }
@@ -1965,6 +2077,7 @@ export default function Page() {
         onAuth={() => setView('auth')}
         user={user}
         onEnter={(s) => {
+          setRestoredSession(null)
           if (s) { setSeed(s); setFreshKey((k) => k + 1) }
           setPage('dashboard')
           setView('app')
@@ -1997,7 +2110,7 @@ export default function Page() {
         }}
         open={sidebarOpen}
         onClose={() => setSidebarOpen(false)}
-        onNew={() => { setSeed(null); setTestSeed(null); setPage('dashboard'); setFreshKey((k) => k + 1) }}
+        onNew={() => { setSeed(null); setRestoredSession(null); setTestSeed(null); setPage('dashboard'); setFreshKey((k) => k + 1) }}
         user={user}
         onLogout={logout}
         onLogin={() => setView('auth')}
@@ -2008,19 +2121,25 @@ export default function Page() {
           key={freshKey}
           user={user}
           seed={seed}
+          restoredSession={restoredSession}
           onNeedAuth={() => setView('auth')}
           onTestPrompt={handleTestPrompt}
           onHome={returnToLanding}
         />
       )}
       {page === 'examples' && (
-        <ExamplesPage onUse={(prompt, category) => { setSeed({ prompt, category }); setPage('dashboard'); setFreshKey((k) => k + 1) }} />
+        <ExamplesPage onUse={(prompt, category) => { setSeed({ prompt, category }); setRestoredSession(null); setPage('dashboard'); setFreshKey((k) => k + 1) }} />
       )}
       {page === 'history' && (
         <HistoryPage
           user={user}
           onNeedAuth={() => setView('auth')}
-          onOpen={(prompt, category) => { setSeed({ prompt, category }); setPage('dashboard'); setFreshKey((k) => k + 1) }}
+          onOpen={(session) => {
+            setRestoredSession(session)
+            setSeed(null)
+            setPage('dashboard')
+            setFreshKey((k) => k + 1)
+          }}
         />
       )}
       {page === 'tests' && <ExperimentsPage user={user} onNeedAuth={() => setView('auth')} seed={testSeed || undefined} />}
