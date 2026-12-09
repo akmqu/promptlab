@@ -8,7 +8,7 @@ import {
   Sparkles, TestTube2, Trash2, Wand2, X, Zap,
 } from 'lucide-react'
 import {
-  AnalysisResult, ApiError, EvalScore, Example, Experiment, SessionSummary,
+  AnalysisResult, ApiError, EvalScore, Example, Experiment, SessionDetail, SessionSummary,
   User, Variant, api,
 } from '@/lib/api'
 
@@ -41,6 +41,25 @@ function errMsg(e: unknown) {
   if (e instanceof ApiError) return e.message
   if (e instanceof Error) return e.message
   return 'Nieoczekiwany błąd'
+}
+
+function parseSavedJson<T>(value: string | null): T | null {
+  if (!value) return null
+  try {
+    return JSON.parse(value) as T
+  } catch {
+    return null
+  }
+}
+
+function isVariantStyle(style: string): style is Variant['style'] {
+  return style === 'krotki' || style === 'rozbudowany' || style === 'krok_po_kroku'
+}
+
+function hasVariantStyle(
+  variant: SessionDetail['variants'][number],
+): variant is SessionDetail['variants'][number] & { style: Variant['style'] } {
+  return isVariantStyle(variant.style)
 }
 
 function classifyApiError(e: unknown): { status: OpStatus; message: string } {
@@ -364,31 +383,43 @@ function Landing({
 }
 
 function Dashboard({
-  user, seed, onNeedAuth, onTestPrompt, onHome,
+  user, seed, restoredSession, onNeedAuth, onTestPrompt, onHome,
 }: {
   user: User | null
   seed?: { prompt: string; category: string } | null
+  restoredSession?: SessionDetail | null
   onNeedAuth: () => void
   onTestPrompt: (variants: Variant[], activeVariant: Variant) => void
   onHome: () => void
 }) {
-  const [prompt, setPrompt] = useState(seed?.prompt || '')
-  const [category, setCategory] = useState(seed?.category || 'Marketing')
-  const [context, setContext] = useState('')
-  const [analysis, setAnalysis] = useState<AnalysisResult | null>(null)
-  const [answers, setAnswers] = useState<string[]>([])
+  const savedAnalysis = parseSavedJson<AnalysisResult>(restoredSession?.analysis_json || null)
+  const savedAnswers = parseSavedJson<{ question: string; answer: string }[]>(restoredSession?.clarifying_json || null)
+  const savedEvaluation = parseSavedJson<{ scores: EvalScore[]; disclaimer?: string }>(restoredSession?.evaluation_json || null)
+  const savedVariants: Variant[] = (restoredSession?.variants || [])
+    .filter(hasVariantStyle)
+    .map(({ id, ...variant }) => variant)
+  const selectedStyle = restoredSession?.variants.find((variant) => variant.id === restoredSession?.selected_variant_id)?.style
+  const initialSelected = savedVariants.find((variant) => variant.style === selectedStyle)
+    || savedVariants[1]
+    || savedVariants[0]
+    || null
+  const [prompt, setPrompt] = useState(restoredSession?.original_prompt || seed?.prompt || '')
+  const [category, setCategory] = useState(restoredSession?.category || seed?.category || 'Marketing')
+  const [context, setContext] = useState(restoredSession?.context || '')
+  const [analysis, setAnalysis] = useState<AnalysisResult | null>(savedAnalysis)
+  const [answers, setAnswers] = useState<string[]>(savedAnswers?.map((answer) => answer.answer) || [])
   const [skippedQuestions, setSkippedQuestions] = useState(false)
-  const [variants, setVariants] = useState<Variant[]>([])
-  const [selected, setSelected] = useState<Variant | null>(null)
+  const [variants, setVariants] = useState<Variant[]>(savedVariants)
+  const [selected, setSelected] = useState<Variant | null>(initialSelected)
   const [modifiedStyles, setModifiedStyles] = useState<Set<Variant['style']>>(new Set())
-  const [showComparison, setShowComparison] = useState(false)
+  const [showComparison, setShowComparison] = useState(Boolean(savedEvaluation?.scores?.length))
   const [copiedSelected, setCopiedSelected] = useState(false)
-  const [scores, setScores] = useState<EvalScore[] | null>(null)
-  const [evaluatedPrompt, setEvaluatedPrompt] = useState<string | null>(null)
-  const [disclaimer, setDisclaimer] = useState('')
+  const [scores, setScores] = useState<EvalScore[] | null>(savedEvaluation?.scores || null)
+  const [evaluatedPrompt, setEvaluatedPrompt] = useState<string | null>(savedEvaluation?.scores?.length ? initialSelected?.content || null : null)
+  const [disclaimer, setDisclaimer] = useState(savedEvaluation?.disclaimer || '')
   const [loading, setLoading] = useState('')
   const [error, setError] = useState('')
-  const [sessionId, setSessionId] = useState<number | null>(null)
+  const [sessionId, setSessionId] = useState<number | null>(restoredSession?.id || null)
 
   const analyze = async () => {
     if (!prompt.trim()) return
@@ -812,10 +843,11 @@ function ExamplesPage({ onUse }: { onUse: (prompt: string, category: string) => 
   )
 }
 
-function HistoryPage({ user, onOpen, onNeedAuth }: { user: User | null; onOpen: (prompt: string, category: string) => void; onNeedAuth: () => void }) {
+function HistoryPage({ user, onOpen, onNeedAuth }: { user: User | null; onOpen: (session: SessionDetail) => void; onNeedAuth: () => void }) {
   const [items, setItems] = useState<SessionSummary[]>([])
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
+  const [openingId, setOpeningId] = useState<number | null>(null)
 
   const load = () => {
     if (!user) return
@@ -836,6 +868,22 @@ function HistoryPage({ user, onOpen, onNeedAuth }: { user: User | null; onOpen: 
 
   useEffect(load, [user])
 
+  const openSession = async (id: number) => {
+    setOpeningId(id)
+    setError('')
+    try {
+      onOpen(await api.getHistory(id))
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 401) {
+        onNeedAuth()
+        return
+      }
+      setError(`Nie udało się otworzyć zapisanej sesji: ${errMsg(e)}`)
+    } finally {
+      setOpeningId(null)
+    }
+  }
+
   if (!user) {
     return (
       <div className="page-wrap">
@@ -855,7 +903,7 @@ function HistoryPage({ user, onOpen, onNeedAuth }: { user: User | null; onOpen: 
       <header className="topbar"><div className="breadcrumbs"><span>PromptLab</span><ChevronRight size={14} /><strong>Historia</strong></div></header>
       <main className="subpage">
         <div className="page-intro"><div><span className="eyebrow">WORKSPACE</span><h1>Historia promptów</h1><p>Wróć do swoich poprzednich sesji.</p></div></div>
-        {error && <div className="error-banner">{error}</div>}
+        {error && <div className="error-banner" role="alert">{error}</div>}
         {loading && <p className="loading-inline">Ładowanie…</p>}
         {!loading && items.length === 0 && <div className="empty-state">Brak zapisanych sesji.</div>}
         <div className="library">
@@ -866,7 +914,9 @@ function HistoryPage({ user, onOpen, onNeedAuth }: { user: User | null; onOpen: 
                 <div><strong>{item.title}</strong>{item.category && <span className="category">{item.category}</span>}</div>
                 <p>{new Date(item.created_at).toLocaleString('pl-PL')} — {item.original_prompt}</p>
               </div>
-              <button className="secondary-button" onClick={() => onOpen(item.original_prompt, item.category || 'Inne')}>Otwórz</button>
+              <button className="secondary-button" onClick={() => void openSession(item.id)} disabled={openingId !== null}>
+                {openingId === item.id ? 'Otwieranie…' : 'Otwórz'}
+              </button>
               <button className="icon-button" aria-label="Usuń" onClick={async () => { await api.deleteHistory(item.id); load() }}><Trash2 size={16} /></button>
             </div>
           ))}
@@ -1625,6 +1675,7 @@ export default function Page() {
   const [sidebarOpen, setSidebarOpen] = useState(false)
   const [user, setUser] = useState<User | null>(null)
   const [seed, setSeed] = useState<{ prompt: string; category: string } | null>(null)
+  const [restoredSession, setRestoredSession] = useState<SessionDetail | null>(null)
   const [testSeed, setTestSeed] = useState<ExperimentSeed | null>(null)
   const [bootstrapped, setBootstrapped] = useState(false)
   const [accountDeleteNotice, setAccountDeleteNotice] = useState('')
@@ -1682,6 +1733,7 @@ export default function Page() {
   const returnToLanding = () => {
     setPage('dashboard')
     setTestSeed(null)
+    setRestoredSession(null)
     setSidebarOpen(false)
     setView('landing')
   }
@@ -1719,6 +1771,7 @@ export default function Page() {
         onAuth={() => setView('auth')}
         user={user}
         onEnter={(s) => {
+          setRestoredSession(null)
           if (s) { setSeed(s); setFreshKey((k) => k + 1) }
           setPage('dashboard')
           setView('app')
@@ -1751,7 +1804,7 @@ export default function Page() {
         }}
         open={sidebarOpen}
         onClose={() => setSidebarOpen(false)}
-        onNew={() => { setSeed(null); setTestSeed(null); setPage('dashboard'); setFreshKey((k) => k + 1) }}
+        onNew={() => { setSeed(null); setRestoredSession(null); setTestSeed(null); setPage('dashboard'); setFreshKey((k) => k + 1) }}
         user={user}
         onLogout={logout}
         onLogin={() => setView('auth')}
@@ -1762,19 +1815,25 @@ export default function Page() {
           key={freshKey}
           user={user}
           seed={seed}
+          restoredSession={restoredSession}
           onNeedAuth={() => setView('auth')}
           onTestPrompt={handleTestPrompt}
           onHome={returnToLanding}
         />
       )}
       {page === 'examples' && (
-        <ExamplesPage onUse={(prompt, category) => { setSeed({ prompt, category }); setPage('dashboard'); setFreshKey((k) => k + 1) }} />
+        <ExamplesPage onUse={(prompt, category) => { setSeed({ prompt, category }); setRestoredSession(null); setPage('dashboard'); setFreshKey((k) => k + 1) }} />
       )}
       {page === 'history' && (
         <HistoryPage
           user={user}
           onNeedAuth={() => setView('auth')}
-          onOpen={(prompt, category) => { setSeed({ prompt, category }); setPage('dashboard'); setFreshKey((k) => k + 1) }}
+          onOpen={(session) => {
+            setRestoredSession(session)
+            setSeed(null)
+            setPage('dashboard')
+            setFreshKey((k) => k + 1)
+          }}
         />
       )}
       {page === 'tests' && <ExperimentsPage user={user} onNeedAuth={() => setView('auth')} seed={testSeed || undefined} />}
