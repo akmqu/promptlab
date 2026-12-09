@@ -21,6 +21,7 @@ const navItems = [
 ]
 
 const CATEGORIES = ['Marketing', 'Pisanie', 'Programowanie', 'Edukacja', 'Produktywność', 'Tłumaczenie', 'Prezentacje', 'Planowanie', 'Inne']
+const GEMINI_UNAVAILABLE_MESSAGE = 'Gemini jest chwilowo niedostępne. Spróbuj ponownie później.'
 
 type OpStatus = 'idle' | 'submitting' | 'success' | 'validation_error' | 'auth_error' | 'server_error' | 'network_error'
 type ExperimentSeed = { title: string; v1: string; v2: string; v3: string; activeSlot: 'V1' | 'V2' | 'V3' }
@@ -60,6 +61,31 @@ function hasVariantStyle(
   variant: SessionDetail['variants'][number],
 ): variant is SessionDetail['variants'][number] & { style: Variant['style'] } {
   return isVariantStyle(variant.style)
+}
+
+function GeminiErrorToast({ onClose }: { onClose: () => void }) {
+  const [isClosing, setIsClosing] = useState(false)
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => setIsClosing(true), 6000)
+    return () => window.clearTimeout(timer)
+  }, [])
+
+  useEffect(() => {
+    if (!isClosing) return
+    const timer = window.setTimeout(onClose, 180)
+    return () => window.clearTimeout(timer)
+  }, [isClosing, onClose])
+
+  return (
+    <div className={`gemini-error-toast${isClosing ? ' is-closing' : ''}`} role="alert">
+      <AlertCircle size={17} aria-hidden="true" />
+      <span>{GEMINI_UNAVAILABLE_MESSAGE}</span>
+      <button type="button" className="gemini-error-toast-close" onClick={() => setIsClosing(true)} aria-label="Zamknij powiadomienie">
+        <X size={17} />
+      </button>
+    </div>
+  )
 }
 
 function classifyApiError(e: unknown): { status: OpStatus; message: string } {
@@ -608,6 +634,7 @@ function Dashboard({
 
   return (
     <div className="page-wrap">
+      {error === GEMINI_UNAVAILABLE_MESSAGE && <GeminiErrorToast onClose={() => setError('')} />}
       <header className="topbar">
         <div className="breadcrumbs"><button type="button" className="breadcrumb-home" onClick={onHome}>PromptLab</button><ChevronRight size={14} /><strong>Dashboard</strong></div>
         {!user && <button className="text-button" onClick={onNeedAuth}>Zaloguj, aby zapisać historię <ArrowRight size={14} /></button>}
@@ -657,7 +684,7 @@ function Dashboard({
           </button>
         </section>
 
-        {error && <div className="error-banner">{error}</div>}
+        {error && error !== GEMINI_UNAVAILABLE_MESSAGE && <div className="error-banner">{error}</div>}
 
         {analysis && (
           <>
