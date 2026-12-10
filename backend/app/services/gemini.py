@@ -52,19 +52,19 @@ def _provider_http_error(exc: genai_errors.APIError) -> HTTPException:
     logger.warning("Gemini request failed: status=%s message=%s", code or "unknown", message)
 
     if code in (401, 403):
-        detail = "Gemini odrzuciło uwierzytelnienie. Sprawdź GEMINI_API_KEY i uprawnienia projektu."
+        detail = "Usługa asystenta AI jest chwilowo niedostępna. Spróbuj ponownie później."
         http_status = status.HTTP_502_BAD_GATEWAY
     elif code == 429:
-        detail = "Limit lub quota Gemini została przekroczona. Spróbuj ponownie później."
+        detail = "Przekroczono chwilowy limit zapytań do asystenta AI. Spróbuj ponownie za chwilę."
         http_status = status.HTTP_503_SERVICE_UNAVAILABLE
     elif code in (400, 404):
-        detail = f"Gemini odrzuciło żądanie ({code}). Sprawdź model i parametry żądania."
+        detail = "Asystent AI nie mógł przetworzyć tego zapytania. Spróbuj ponownie."
         http_status = status.HTTP_502_BAD_GATEWAY
     elif code is not None and code >= 500:
         detail = "Gemini jest chwilowo niedostępne. Spróbuj ponownie później."
         http_status = status.HTTP_503_SERVICE_UNAVAILABLE
     else:
-        detail = "Gemini odrzuciło żądanie. Spróbuj ponownie później."
+        detail = "Asystent AI nie mógł teraz przetworzyć żądania. Spróbuj ponownie później."
         http_status = status.HTTP_502_BAD_GATEWAY
 
     logger.debug("Gemini sanitized provider detail: %s", message)
@@ -75,7 +75,7 @@ def _client() -> genai.Client:
     settings = get_settings()
     if not settings.gemini_api_key:
         raise GeminiUnavailableError(
-            "Brak konfiguracji GEMINI_API_KEY. Dodaj klucz w pliku backend/.env."
+            "Funkcje analizy i generowania AI są obecnie niedostępne. Spróbuj ponownie później."
         )
     return genai.Client(api_key=settings.gemini_api_key)
 
@@ -160,7 +160,7 @@ async def generate_structured(
         logger.warning("Gemini request timed out after %.1fs", settings.ai_timeout_seconds)
         raise HTTPException(
             status_code=status.HTTP_504_GATEWAY_TIMEOUT,
-            detail="Przekroczono limit czasu oczekiwania na odpowiedź modelu Gemini. Spróbuj ponownie.",
+            detail="Przekroczono czas oczekiwania na odpowiedź asystenta AI. Spróbuj ponownie.",
         ) from exc
     except genai_errors.APIError as exc:
         raise _provider_http_error(exc) from exc
@@ -171,20 +171,20 @@ async def generate_structured(
         )
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Połączenie z Gemini zostało przerwane. Spróbuj ponownie za chwilę.",
+            detail="Połączenie z asystentem AI zostało przerwane. Spróbuj ponownie za chwilę.",
         ) from exc
     except Exception as exc:  # noqa: BLE001
         logger.exception("Unexpected Gemini client error: type=%s", exc.__class__.__name__)
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="Nieoczekiwany błąd połączenia z Gemini. Sprawdź logi backendu.",
+            detail="Wystąpił nieoczekiwany błąd podczas komunikacji z asystentem AI. Spróbuj ponownie później.",
         ) from exc
 
     text = (getattr(response, "text", None) or "").strip()
     if not text:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="Model nie zwrócił treści. Spróbuj ponownie.",
+            detail="Asystent AI nie zwrócił odpowiedzi. Spróbuj ponownie.",
         )
 
     try:
@@ -193,5 +193,5 @@ async def generate_structured(
     except (json.JSONDecodeError, ValidationError) as exc:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="Nieprawidłowa odpowiedź modelu. Spróbuj ponownie.",
+            detail="Otrzymano nieprawidłową odpowiedź od asystenta AI. Spróbuj ponownie.",
         ) from exc

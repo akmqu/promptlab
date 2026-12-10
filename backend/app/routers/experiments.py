@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
@@ -11,6 +12,7 @@ from app.database import get_db
 from app.deps import get_current_user
 from app.models import Experiment, ExperimentVersion, User
 from app.schemas import (
+    EvaluationSummaryOut,
     ExperimentCreate,
     ExperimentEvaluateRequest,
     ExperimentEvaluateResponse,
@@ -18,6 +20,11 @@ from app.schemas import (
     ExperimentScoreRow,
     ExperimentUpdate,
     MessageOut,
+    VariantSummaryOut,
+)
+from app.services.evaluation_summary import (
+    ProcessedExperimentEvaluation,
+    evaluate_and_summarize_rows,
 )
 from app.services.gemini import generate_structured
 
@@ -32,16 +39,109 @@ DEFAULT_CRITERIA = [
 ]
 
 
+class _RawExperimentScoreRow(BaseModel):
+    criterion: str
+    scores: dict[str, Any] = Field(default_factory=dict)
+    feedback: dict[str, Any] = Field(default_factory=dict)
+
+
 class _ExpEvalLLM(BaseModel):
-    rows: list[ExperimentScoreRow] = Field(default_factory=list)
+    rows: list[_RawExperimentScoreRow] = Field(default_factory=list)
+
+
+def build_experiment_evaluate_response(
+    *,
+    raw_rows: list[Any],
+    expected_criteria: list[str] | None,
+    variant_labels: list[str] | None,
+    disclaimer: str | None = None,
+) -> ExperimentEvaluateResponse:
+    processed: ProcessedExperimentEvaluation = evaluate_and_summarize_rows(
+        raw_rows=raw_rows,
+        expected_criteria=expected_criteria,
+        variant_labels=variant_labels,
+    )
+    rows_out = [
+        ExperimentScoreRow(
+            criterion=row.criterion,
+            scores=row.scores,
+            feedback=row.feedback,
+        )
+        for row in processed.rows
+    ]
+    summary_out = EvaluationSummaryOut(
+        outcome=processed.summary.outcome,
+        scoring_direction=processed.summary.scoring_direction,
+        scale_min=processed.summary.scale_min,
+        scale_max=processed.summary.scale_max,
+        aggregation_method=processed.summary.aggregation_method,
+        weighted=processed.summary.weighted,
+        is_comparable=processed.summary.is_comparable,
+        is_complete=processed.summary.is_complete,
+        total_criteria_count=processed.summary.total_criteria_count,
+        best_variants=processed.summary.best_variants,
+        variants=[
+            VariantSummaryOut(
+                variant_label=v.variant_label,
+                average_score=v.average_score,
+                exact_numerator=v.exact_numerator,
+                exact_denominator=v.exact_denominator,
+                available_count=v.available_count,
+                total_criteria_count=v.total_criteria_count,
+                completeness_ratio=v.completeness_ratio,
+                is_complete=v.is_complete,
+                has_data=v.has_data,
+                evaluated_criteria=v.evaluated_criteria,
+                missing_criteria=v.missing_criteria,
+                is_best=v.is_best,
+                rank=v.rank,
+                status_label=v.status_label,
+            )
+            for v in processed.summary.variants
+        ],
+        message=processed.summary.message,
+        comparability_note=processed.summary.comparability_note,
+        warnings=processed.summary.warnings,
+    )
+    if disclaimer is not None:
+        return ExperimentEvaluateResponse(
+            rows=rows_out,
+            summary=summary_out,
+            disclaimer=disclaimer,
+        )
+    return ExperimentEvaluateResponse(rows=rows_out, summary=summary_out)
+
+
+def _normalize_stored_evaluation_json(exp: Experiment, criteria: list[str]) -> str | None:
+    if not exp.evaluation_json:
+        return None
+    try:
+        parsed = json.loads(exp.evaluation_json)
+    except json.JSONDecodeError:
+        return exp.evaluation_json
+
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("rows"), list):
+        return exp.evaluation_json
+
+    if isinstance(parsed.get("summary"), dict):
+        return exp.evaluation_json
+
+    enriched = build_experiment_evaluate_response(
+        raw_rows=parsed["rows"],
+        expected_criteria=criteria,
+        variant_labels=[v.label for v in exp.versions],
+        disclaimer=parsed.get("disclaimer") if isinstance(parsed.get("disclaimer"), str) else None,
+    )
+    return enriched.model_dump_json()
 
 
 def _to_out(exp: Experiment) -> ExperimentOut:
+    criteria = json.loads(exp.criteria_json)
     return ExperimentOut(
         id=exp.id,
         title=exp.title,
-        criteria=json.loads(exp.criteria_json),
-        evaluation_json=exp.evaluation_json,
+        criteria=criteria,
+        evaluation_json=_normalize_stored_evaluation_json(exp, criteria),
         created_at=exp.created_at,
         updated_at=exp.updated_at,
         versions=list(exp.versions),
@@ -116,6 +216,7 @@ def update_experiment(
         exp.title = payload.title.strip()
     if payload.criteria is not None:
         exp.criteria_json = json.dumps(payload.criteria, ensure_ascii=False)
+        exp.evaluation_json = None
     if payload.versions is not None:
         for old in list(exp.versions):
             db.delete(old)
@@ -128,6 +229,7 @@ def update_experiment(
                     content=version.content,
                 )
             )
+        exp.evaluation_json = None
     db.commit()
     return _to_out(_get_owned(db, user, experiment_id))
 
@@ -162,7 +264,11 @@ async def evaluate_experiment(
         f"Wersje:\n{versions_block}"
     )
     raw = await generate_structured(user_prompt=task, schema=_ExpEvalLLM, temperature=0.25)
-    result = ExperimentEvaluateResponse(rows=raw.rows)
+    result = build_experiment_evaluate_response(
+        raw_rows=raw.rows,
+        expected_criteria=criteria,
+        variant_labels=[v.label for v in exp.versions],
+    )
     exp.evaluation_json = result.model_dump_json()
     db.commit()
     return result

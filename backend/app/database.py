@@ -73,8 +73,38 @@ def _migrate_users_table() -> None:
             conn.execute(text(stmt))
 
 
+def _migrate_password_reset_tokens_table() -> None:
+    from app.models import PasswordResetToken
+
+    inspector = inspect(engine)
+    if "password_reset_tokens" not in inspector.get_table_names():
+        PasswordResetToken.__table__.create(bind=engine, checkfirst=True)
+        return
+
+    existing_columns = {col["name"] for col in inspector.get_columns("password_reset_tokens")}
+    ddl_statements: list[str] = []
+
+    if "email" not in existing_columns:
+        ddl_statements.append("ALTER TABLE password_reset_tokens ADD COLUMN email VARCHAR(255) NOT NULL DEFAULT ''")
+    if "used" not in existing_columns:
+        ddl_statements.append("ALTER TABLE password_reset_tokens ADD COLUMN used BOOLEAN NOT NULL DEFAULT 0")
+    if "used_at" not in existing_columns:
+        ddl_statements.append("ALTER TABLE password_reset_tokens ADD COLUMN used_at DATETIME NULL")
+    if "revoked_at" not in existing_columns:
+        ddl_statements.append("ALTER TABLE password_reset_tokens ADD COLUMN revoked_at DATETIME NULL")
+
+    if not ddl_statements:
+        return
+
+    with engine.begin() as conn:
+        for stmt in ddl_statements:
+            conn.execute(text(stmt))
+
+
 def init_db() -> None:
     from app import models  # noqa: F401
 
+    get_settings().log_security_warnings()
     Base.metadata.create_all(bind=engine)
     _migrate_users_table()
+    _migrate_password_reset_tokens_table()

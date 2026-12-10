@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import timedelta
 import os
+from types import SimpleNamespace
 from unittest.mock import patch
 
 os.environ["DATABASE_URL"] = "sqlite:///./test_promptlab.db"
@@ -18,11 +19,19 @@ from app.models import (
     EmailVerificationToken,
     Experiment,
     ExperimentVersion,
+    PasswordResetToken,
     PromptSession,
     PromptVariant,
     User,
 )
-from app.security import hash_verification_token, rate_limiter
+from app.security import (
+    PROGRESSIVE_DELAY_MAX_SECONDS,
+    RateLimiter,
+    compute_progressive_delay,
+    get_client_ip,
+    hash_verification_token,
+    rate_limiter,
+)
 from app.services.email import EmailDeliveryError
 
 CSRF_HEADERS = {"X-Requested-With": "XMLHttpRequest"}
@@ -40,6 +49,8 @@ def clean_env(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("SMTP_HOST", "")
     monkeypatch.setenv("SMTP_FROM_EMAIL", "")
     monkeypatch.setenv("EMAIL_VERIFICATION_RESEND_COOLDOWN_SECONDS", "60")
+    monkeypatch.setenv("PASSWORD_RESET_RESEND_COOLDOWN_SECONDS", "60")
+    monkeypatch.setenv("TRUST_PROXY_HEADERS", "true")
     _reset_state()
     yield
     get_settings.cache_clear()
@@ -51,7 +62,12 @@ def _new_client() -> TestClient:
     return TestClient(app, headers=CSRF_HEADERS)
 
 
-def _register_user(client: TestClient, email: str, password: str = "StrongPass1!", display_name: str = "Tester") -> dict:
+def _register_user(
+    client: TestClient,
+    email: str,
+    password: str = "StrongPass1!",
+    display_name: str = "Tester",
+) -> dict:
     res = client.post(
         "/api/auth/register",
         json={"email": email, "password": password, "display_name": display_name},
@@ -191,7 +207,7 @@ def test_change_password_cannot_affect_another_user() -> None:
         ("OldPass123!", "NewPass123!", "DifferentPass123!"),  # mismatch confirmation
         ("OldPass123!", "OldPass123!", "OldPass123!"),  # same as current
         ("OldPass123!", "A" * 70 + "b1!", "A" * 70 + "b1!"),  # > 72 bytes
-        ("OldPass123!", "User@example.com1", "User@example.com1"),  # wait: valid distinct
+        ("OldPass123!", "User@example.com1", "User@example.com1"),  # valid distinct
     ],
 )
 def test_change_password_policy_and_format_validation(current_pwd: str, new_pwd: str, confirm_pwd: str) -> None:
@@ -319,7 +335,340 @@ def test_change_password_rate_limiting() -> None:
 
 
 # ==============================================================================
-# 2. TESTY WERYFIKACJI ADRESU E-MAIL
+# 2. TESTY LIMITERA LOGOWANIA, NAGŁÓWKÓW PROXY I RESETU PO SUKCESIE
+# ==============================================================================
+
+
+def test_successful_logins_do_not_trigger_rate_limit() -> None:
+    client = _new_client()
+    _register_user(client, "legit@example.com", "StrongPass1!")
+    client.post("/api/auth/logout")
+
+    # Even 25 consecutive successful logins never lock out the legitimate user
+    for _ in range(25):
+        login_res = client.post(
+            "/api/auth/login",
+            json={"email": "legit@example.com", "password": "StrongPass1!"},
+        )
+        assert login_res.status_code == 200
+        client.post("/api/auth/logout")
+
+
+def test_successful_login_resets_failed_attempt_counter() -> None:
+    client = _new_client()
+    _register_user(client, "resetcounter@example.com", "StrongPass1!")
+    client.post("/api/auth/logout")
+
+    with patch("app.routers.auth.apply_progressive_delay"):
+        # 6 failed attempts (below the 8-attempt per-IP-account limit)
+        for _ in range(6):
+            fail = client.post(
+                "/api/auth/login",
+                json={"email": "resetcounter@example.com", "password": "WrongPassword1!"},
+            )
+            assert fail.status_code == 401
+
+        # Legitimate login succeeds and resets the account failure counters
+        ok = client.post(
+            "/api/auth/login",
+            json={"email": "resetcounter@example.com", "password": "StrongPass1!"},
+        )
+        assert ok.status_code == 200
+        client.post("/api/auth/logout")
+
+        # Another 6 failed attempts are allowed because the counter was reset on success
+        for _ in range(6):
+            fail_again = client.post(
+                "/api/auth/login",
+                json={"email": "resetcounter@example.com", "password": "WrongPassword1!"},
+            )
+            assert fail_again.status_code == 401
+
+
+def test_login_rate_limit_blocks_after_8_failed_attempts_and_supports_proxy_headers() -> None:
+    client = _new_client()
+    _register_user(client, "proxyuser@example.com", "StrongPass1!")
+    client.post("/api/auth/logout")
+
+    with patch("app.routers.auth.apply_progressive_delay"):
+        # Attacker behind load balancer (10.0.0.5) with client IP 198.51.100.10 fails 8 times
+        for _ in range(8):
+            res = client.post(
+                "/api/auth/login",
+                headers={"X-Forwarded-For": "198.51.100.10, 10.0.0.5"},
+                json={"email": "proxyuser@example.com", "password": "WrongPassword1!"},
+            )
+            assert res.status_code == 401
+
+        # 9th attempt from 198.51.100.10 is blocked with 429
+        blocked = client.post(
+            "/api/auth/login",
+            headers={"X-Forwarded-For": "198.51.100.10, 10.0.0.5"},
+            json={"email": "proxyuser@example.com", "password": "StrongPass1!"},
+        )
+        assert blocked.status_code == 429
+        assert "Retry-After" in blocked.headers
+
+        # Another legitimate client behind the same load balancer (198.51.100.20) is NOT blocked
+        other_client_login = client.post(
+            "/api/auth/login",
+            headers={"X-Forwarded-For": "198.51.100.20, 10.0.0.5"},
+            json={"email": "proxyuser@example.com", "password": "StrongPass1!"},
+        )
+        assert other_client_login.status_code == 200
+
+
+def test_login_aggregate_account_rate_limit_protects_against_distributed_attacks() -> None:
+    client = _new_client()
+    _register_user(client, "target@example.com", "StrongPass1!")
+    _register_user(client, "bystander@example.com", "StrongPass1!")
+    client.post("/api/auth/logout")
+
+    with patch("app.routers.auth.apply_progressive_delay"):
+        # 15 failed attempts spread across 15 distinct client IPs (1 per IP)
+        for idx in range(15):
+            res = client.post(
+                "/api/auth/login",
+                headers={"X-Forwarded-For": f"203.0.113.{idx + 1}"},
+                json={"email": "target@example.com", "password": "WrongPassword1!"},
+            )
+            assert res.status_code == 401
+
+        # 16th attempt from a brand-new IP is blocked by the aggregate per-account limit
+        blocked = client.post(
+            "/api/auth/login",
+            headers={"X-Forwarded-For": "203.0.113.250"},
+            json={"email": "target@example.com", "password": "StrongPass1!"},
+        )
+        assert blocked.status_code == 429
+
+        # Other accounts remain completely unaffected
+        bystander_ok = client.post(
+            "/api/auth/login",
+            headers={"X-Forwarded-For": "203.0.113.250"},
+            json={"email": "bystander@example.com", "password": "StrongPass1!"},
+        )
+        assert bystander_ok.status_code == 200
+
+
+def test_get_client_ip_parses_proxy_headers_and_ipv6_ports() -> None:
+    req_xff = SimpleNamespace(
+        headers={"x-forwarded-for": "10.0.0.1, 198.51.100.42:54321, 172.16.0.2"},
+        client=SimpleNamespace(host="10.0.0.1"),
+    )
+    assert get_client_ip(req_xff) == "198.51.100.42"  # type: ignore[arg-type]
+
+    req_ipv6 = SimpleNamespace(
+        headers={"x-real-ip": "[2001:db8::1]:443"},
+        client=SimpleNamespace(host="127.0.0.1"),
+    )
+    assert get_client_ip(req_ipv6) == "2001:db8::1"  # type: ignore[arg-type]
+
+    req_invalid = SimpleNamespace(
+        headers={"x-forwarded-for": "not-an-ip, 0.0.0.0"},
+        client=SimpleNamespace(host="127.0.0.1"),
+    )
+    assert get_client_ip(req_invalid) == "127.0.0.1"  # type: ignore[arg-type]
+
+
+def test_rate_limiter_cleanup_and_progressive_delay() -> None:
+    limiter = RateLimiter()
+    limiter.record("expired-key", window_seconds=0)
+    assert "expired-key" in limiter._events
+    removed = limiter.cleanup()
+    assert removed == 1
+    assert "expired-key" not in limiter._events
+
+    assert compute_progressive_delay(0) == 0.0
+    assert compute_progressive_delay(1) == 0.0
+    assert compute_progressive_delay(2) == 0.25
+    assert compute_progressive_delay(3) == 0.5
+    assert compute_progressive_delay(10) == PROGRESSIVE_DELAY_MAX_SECONDS
+
+
+# ==============================================================================
+# 3. TESTY RESETOWANIA HASŁA (FORGOT PASSWORD & RESET PASSWORD)
+# ==============================================================================
+
+
+def test_password_reset_full_flow_invalidates_sessions_and_updates_password(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SMTP_HOST", "smtp.example.test")
+    monkeypatch.setenv("SMTP_FROM_EMAIL", "noreply@promptlab.test")
+    get_settings.cache_clear()
+
+    active_session = _new_client()
+    with patch("app.routers.auth.send_verification_email"):
+        _register_user(active_session, "resetme@example.com", "OldPass123!", "Reset User")
+
+    assert active_session.get("/api/auth/me").status_code == 200
+
+    reset_payloads: list[dict] = []
+    anon_client = _new_client()
+    with patch("app.routers.auth.send_password_reset_email", side_effect=lambda **kw: reset_payloads.append(kw)):
+        forgot_res = anon_client.post(
+            "/api/auth/forgot-password",
+            json={"email": "resetme@example.com"},
+        )
+    assert forgot_res.status_code == 200
+    assert len(reset_payloads) == 1
+    raw_token = reset_payloads[0]["raw_token"]
+    assert len(raw_token) >= 32
+
+    # Ensure only SHA-256 hash is stored in password_reset_tokens
+    with SessionLocal() as db:
+        token_row = db.scalar(select(PasswordResetToken))
+        assert token_row is not None
+        assert token_row.token_hash != raw_token
+        assert token_row.token_hash == hash_verification_token(raw_token)
+        assert token_row.used is False
+        assert token_row.used_at is None
+
+    # Complete password reset
+    reset_res = anon_client.post(
+        "/api/auth/reset-password",
+        json={
+            "token": raw_token,
+            "new_password": "BrandNewPass99!",
+            "confirm_password": "BrandNewPass99!",
+        },
+    )
+    assert reset_res.status_code == 200
+
+    # Token is marked as used and cannot be replayed
+    with SessionLocal() as db:
+        token_after = db.scalar(select(PasswordResetToken))
+        assert token_after is not None
+        assert token_after.used is True
+        assert token_after.used_at is not None
+
+    replay = anon_client.post(
+        "/api/auth/reset-password",
+        json={
+            "token": raw_token,
+            "new_password": "AnotherPass88!",
+            "confirm_password": "AnotherPass88!",
+        },
+    )
+    assert replay.status_code == 400
+    assert "wykorzystany" in replay.json()["detail"].lower()
+
+    # Existing active session was invalidated via session_version bump
+    assert active_session.get("/api/auth/me").status_code == 401
+
+    # Old password no longer works
+    old_login = anon_client.post(
+        "/api/auth/login",
+        json={"email": "resetme@example.com", "password": "OldPass123!"},
+    )
+    assert old_login.status_code == 401
+
+    # New password works
+    new_login = anon_client.post(
+        "/api/auth/login",
+        json={"email": "resetme@example.com", "password": "BrandNewPass99!"},
+    )
+    assert new_login.status_code == 200
+    assert anon_client.get("/api/auth/me").json()["password_changed_at"] is not None
+
+
+def test_password_reset_rejects_expired_revoked_and_weak_passwords(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SMTP_HOST", "smtp.example.test")
+    monkeypatch.setenv("SMTP_FROM_EMAIL", "noreply@promptlab.test")
+    monkeypatch.setenv("PASSWORD_RESET_RESEND_COOLDOWN_SECONDS", "0")
+    get_settings.cache_clear()
+
+    client = _new_client()
+    with patch("app.routers.auth.send_verification_email"):
+        _register_user(client, "tokens@example.com", "OldPass123!")
+    client.post("/api/auth/logout")
+
+    sent: list[dict] = []
+    with patch("app.routers.auth.send_password_reset_email", side_effect=lambda **kw: sent.append(kw)):
+        assert client.post("/api/auth/forgot-password", json={"email": "tokens@example.com"}).status_code == 200
+        first_token = sent[0]["raw_token"]
+
+        # Weak password or password matching email fails with 422 WITHOUT burning the valid token
+        weak_res = client.post(
+            "/api/auth/reset-password",
+            json={
+                "token": first_token,
+                "new_password": "weak",
+                "confirm_password": "weak",
+            },
+        )
+        assert weak_res.status_code == 422
+
+        email_pwd_res = client.post(
+            "/api/auth/reset-password",
+            json={
+                "token": first_token,
+                "new_password": "Tokens@example.com",
+                "confirm_password": "Tokens@example.com",
+            },
+        )
+        assert email_pwd_res.status_code == 422
+
+        # Issuing a second reset token revokes the first one
+        assert client.post("/api/auth/forgot-password", json={"email": "tokens@example.com"}).status_code == 200
+        second_token = sent[1]["raw_token"]
+
+    revoked_res = client.post(
+        "/api/auth/reset-password",
+        json={
+            "token": first_token,
+            "new_password": "ValidNewPass1!",
+            "confirm_password": "ValidNewPass1!",
+        },
+    )
+    assert revoked_res.status_code == 400
+    assert "unieważniony" in revoked_res.json()["detail"].lower()
+
+    # Expire the second token in DB
+    with SessionLocal() as db:
+        row = db.scalar(
+            select(PasswordResetToken).where(PasswordResetToken.token_hash == hash_verification_token(second_token))
+        )
+        assert row is not None
+        row.expires_at = utc_now() - timedelta(minutes=1)
+        db.commit()
+
+    expired_res = client.post(
+        "/api/auth/reset-password",
+        json={
+            "token": second_token,
+            "new_password": "ValidNewPass1!",
+            "confirm_password": "ValidNewPass1!",
+        },
+    )
+    assert expired_res.status_code == 400
+    assert "wygasł" in expired_res.json()["detail"].lower()
+
+
+def test_forgot_password_prevents_account_enumeration(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SMTP_HOST", "smtp.example.test")
+    monkeypatch.setenv("SMTP_FROM_EMAIL", "noreply@promptlab.test")
+    get_settings.cache_clear()
+
+    client = _new_client()
+    with patch("app.routers.auth.send_verification_email"):
+        _register_user(client, "known@example.com", "StrongPass1!")
+    client.post("/api/auth/logout")
+
+    with patch("app.routers.auth.send_password_reset_email"):
+        res_known = client.post("/api/auth/forgot-password", json={"email": "known@example.com"})
+        res_unknown = client.post("/api/auth/forgot-password", json={"email": "unknown@example.com"})
+
+    assert res_known.status_code == 200
+    assert res_unknown.status_code == 200
+    assert res_known.json()["message"] == res_unknown.json()["message"]
+
+
+# ==============================================================================
+# 4. TESTY WERYFIKACJI ADRESU E-MAIL
 # ==============================================================================
 
 
@@ -537,6 +886,11 @@ def test_concurrent_verification_race_condition_allows_single_claim(monkeypatch:
     assert statuses == [200, 400]
 
 
+# ==============================================================================
+# 5. TESTY USUWANIA KONTA
+# ==============================================================================
+
+
 def test_delete_account_removes_owned_data_and_clears_session_cookie() -> None:
     client = _new_client()
     user = _register_user(client, "delete@example.com")
@@ -572,6 +926,12 @@ def test_delete_account_removes_owned_data_and_clears_session_cookie() -> None:
                     token_hash="a" * 64,
                     expires_at=utc_now() + timedelta(days=1),
                 ),
+                PasswordResetToken(
+                    user_id=user_id,
+                    email="delete@example.com",
+                    token_hash="b" * 64,
+                    expires_at=utc_now() + timedelta(hours=1),
+                ),
             ]
         )
         db.commit()
@@ -597,6 +957,9 @@ def test_delete_account_removes_owned_data_and_clears_session_cookie() -> None:
         assert db.scalar(select(PromptVariant.id).where(PromptVariant.session_id == prompt_session_id)) is None
         assert db.scalar(
             select(EmailVerificationToken.id).where(EmailVerificationToken.user_id == user_id)
+        ) is None
+        assert db.scalar(
+            select(PasswordResetToken.id).where(PasswordResetToken.user_id == user_id)
         ) is None
         assert db.get(Experiment, experiment_id) is None
         assert db.scalar(
