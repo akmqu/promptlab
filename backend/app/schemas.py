@@ -290,12 +290,53 @@ class ExperimentEvaluateRequest(BaseModel):
 
 class ExperimentScoreRow(BaseModel):
     criterion: str
-    scores: dict[str, float]
-    feedback: dict[str, str]
+    scores: dict[str, float | None]
+    feedback: dict[str, str] = Field(default_factory=dict)
+
+
+class VariantSummaryOut(BaseModel):
+    variant_label: str
+    average_score: float | None = None
+    exact_numerator: int | None = None
+    exact_denominator: int | None = None
+    available_count: int
+    total_criteria_count: int
+    completeness_ratio: float
+    is_complete: bool
+    has_data: bool
+    evaluated_criteria: list[str] = Field(default_factory=list)
+    missing_criteria: list[str] = Field(default_factory=list)
+    is_best: bool = False
+    rank: int | None = None
+    status_label: str
+
+
+class EvaluationSummaryOut(BaseModel):
+    outcome: Literal[
+        "winner",
+        "tie",
+        "no_data",
+        "insufficient_variants",
+        "incomparable",
+    ]
+    scoring_direction: Literal["higher_is_better"] = "higher_is_better"
+    scale_min: float = 1.0
+    scale_max: float = 10.0
+    aggregation_method: Literal["arithmetic_mean"] = "arithmetic_mean"
+    weighted: bool = False
+    is_comparable: bool
+    is_complete: bool
+    total_criteria_count: int
+    best_variants: list[str] = Field(default_factory=list)
+    variants: list[VariantSummaryOut] = Field(default_factory=list)
+    message: str
+    comparability_note: str | None = None
+    warnings: list[str] = Field(default_factory=list)
 
 
 class ExperimentEvaluateResponse(BaseModel):
     rows: list[ExperimentScoreRow]
+    summary: EvaluationSummaryOut
     disclaimer: str = (
         "Oceny są szacunkami modelu AI i mogą się różnić między uruchomieniami. "
         "Nie stanowią dowodu statystycznej przewagi."

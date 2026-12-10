@@ -2,14 +2,15 @@
 
 import { useEffect, useState, type FormEvent } from 'react'
 import {
-  AlertCircle, ArrowRight, BarChart3, BookOpen, Check, CheckCircle2, ChevronDown,
-  ChevronRight, Copy, Eye, EyeOff, History, Info, KeyRound, Lightbulb, LogOut,
-  Mail, Menu, Plus, RefreshCw, Search, Settings, ShieldAlert, ShieldCheck,
-  Sparkles, TestTube2, Trash2, Wand2, X, Zap,
+  AlertCircle, AlertTriangle, ArrowRight, Award, BarChart3, BookOpen, Check, CheckCircle2,
+  ChevronDown, ChevronRight, Copy, Eye, EyeOff, History, Info, KeyRound, Lightbulb, LogOut,
+  Mail, Menu, Plus, RefreshCw, Scale, Search, Settings, ShieldAlert, ShieldCheck, Sparkles,
+  TestTube2, Trash2, Trophy, Wand2, X, Zap,
 } from 'lucide-react'
 import {
-  AnalysisResult, ApiError, EvalScore, Example, Experiment, SessionDetail, SessionSummary,
-  User, Variant, api,
+  AnalysisResult, ApiError, EvalScore, EvaluationSummary, Example, Experiment,
+  ExperimentEvaluateResult, ExperimentScoreRow, SessionDetail, SessionSummary, User, Variant,
+  VariantSummary, api,
 } from '@/lib/api'
 
 const navItems = [
@@ -22,9 +23,11 @@ const navItems = [
 
 const CATEGORIES = ['Marketing', 'Pisanie', 'Programowanie', 'Edukacja', 'Produktywność', 'Tłumaczenie', 'Prezentacje', 'Planowanie', 'Inne']
 const GEMINI_UNAVAILABLE_MESSAGE = 'Gemini jest chwilowo niedostępne. Spróbuj ponownie później.'
+const CANONICAL_VERSION_LABELS = ['V1', 'V2', 'V3'] as const
 
 type OpStatus = 'idle' | 'submitting' | 'success' | 'validation_error' | 'auth_error' | 'server_error' | 'network_error'
 type ExperimentSeed = { title: string; v1: string; v2: string; v3: string; activeSlot: 'V1' | 'V2' | 'V3' }
+type ExactScaledScore = { scaledSum: number; count: number }
 
 function Logo({ onHome }: { onHome?: () => void } = {}) {
   const content = (
@@ -51,6 +54,321 @@ function parseSavedJson<T>(value: string | null): T | null {
   } catch {
     return null
   }
+}
+
+function isValidScore(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 1 && value <= 10
+}
+
+function computeValidPairAverages(scores: EvalScore[] | null) {
+  if (!scores || scores.length === 0) {
+    return { originalAvg: null as number | null, improvedAvg: null as number | null, originalCount: 0, improvedCount: 0 }
+  }
+  const validOriginal = scores.map((s) => s.original).filter(isValidScore)
+  const validImproved = scores.map((s) => s.improved).filter(isValidScore)
+  return {
+    originalAvg: validOriginal.length > 0 ? validOriginal.reduce((a, b) => a + b, 0) / validOriginal.length : null,
+    improvedAvg: validImproved.length > 0 ? validImproved.reduce((a, b) => a + b, 0) / validImproved.length : null,
+    originalCount: validOriginal.length,
+    improvedCount: validImproved.length,
+  }
+}
+
+function buildFallbackExperimentEvaluation(
+  rawRows: unknown[],
+  expectedCriteria: string[],
+  variantLabels: string[],
+  disclaimer?: string,
+): ExperimentEvaluateResult {
+  const labels = CANONICAL_VERSION_LABELS.filter((lbl) => variantLabels.includes(lbl))
+  const effectiveLabels: string[] = labels.length > 0 ? [...labels] : [...CANONICAL_VERSION_LABELS]
+  const warnings: string[] = []
+  const rowMap = new Map<string, ExperimentScoreRow>()
+
+  rawRows.forEach((rawRow) => {
+    if (!rawRow || typeof rawRow !== 'object') return
+    const record = rawRow as Record<string, unknown>
+    const crit = typeof record.criterion === 'string' ? record.criterion.trim() : ''
+    if (!crit || rowMap.has(crit.toLowerCase())) return
+    const rawScores = (record.scores && typeof record.scores === 'object' ? record.scores : {}) as Record<string, unknown>
+    const rawFeedback = (record.feedback && typeof record.feedback === 'object' ? record.feedback : {}) as Record<string, unknown>
+
+    const sanitizedScores: Record<string, number | null> = {}
+    const sanitizedFeedback: Record<string, string> = {}
+
+    for (const lbl of effectiveLabels) {
+      const val = rawScores[lbl]
+      if (val === undefined || val === null || (typeof val === 'string' && val.trim() === '')) {
+        sanitizedScores[lbl] = null
+      } else if (isValidScore(val)) {
+        sanitizedScores[lbl] = val
+      } else {
+        sanitizedScores[lbl] = null
+        warnings.push(`Wykluczono nieprawidłową ocenę dla ${lbl} w kryterium '${crit}'.`)
+      }
+      const fb = rawFeedback[lbl]
+      if (typeof fb === 'string' && fb.trim()) {
+        sanitizedFeedback[lbl] = fb.trim()
+      }
+    }
+
+    rowMap.set(crit.toLowerCase(), {
+      criterion: crit,
+      scores: sanitizedScores,
+      feedback: sanitizedFeedback,
+    })
+  })
+
+  const criteriaList = expectedCriteria.length > 0
+    ? expectedCriteria
+    : Array.from(rowMap.values()).map((r) => r.criterion)
+
+  const rows: ExperimentScoreRow[] = criteriaList.map((crit) => {
+    const existing = rowMap.get(crit.toLowerCase())
+    if (existing) return { ...existing, criterion: crit }
+    const emptyScores: Record<string, number | null> = {}
+    for (const lbl of effectiveLabels) emptyScores[lbl] = null
+    return { criterion: crit, scores: emptyScores, feedback: {} }
+  })
+
+  const totalCriteria = rows.length
+  const scaledScoresByLabel = new Map<string, ExactScaledScore>()
+
+  const variants: VariantSummary[] = effectiveLabels.map((lbl) => {
+    const evaluatedCriteria: string[] = []
+    const missingCriteria: string[] = []
+    const validScores: number[] = []
+
+    for (const row of rows) {
+      const val = row.scores[lbl]
+      if (isValidScore(val)) {
+        evaluatedCriteria.push(row.criterion)
+        validScores.push(val)
+      } else {
+        missingCriteria.push(row.criterion)
+      }
+    }
+
+    const availableCount = validScores.length
+    const hasData = availableCount > 0
+    const isComplete = totalCriteria > 0 && availableCount === totalCriteria
+    const completenessRatio = totalCriteria > 0 ? Number((availableCount / totalCriteria).toFixed(4)) : 0
+
+    let averageScore: number | null = null
+    if (hasData) {
+      const scaledSum = validScores.reduce((acc, s) => acc + Math.round(s * 1_000_000), 0)
+      scaledScoresByLabel.set(lbl, { scaledSum, count: availableCount })
+      const rawAvg = validScores.reduce((acc, n) => acc + n, 0) / availableCount
+      averageScore = Number(rawAvg.toFixed(2))
+    }
+
+    return {
+      variant_label: lbl,
+      average_score: averageScore,
+      exact_numerator: null,
+      exact_denominator: null,
+      available_count: availableCount,
+      total_criteria_count: totalCriteria,
+      completeness_ratio: completenessRatio,
+      is_complete: isComplete,
+      has_data: hasData,
+      evaluated_criteria: evaluatedCriteria,
+      missing_criteria: missingCriteria,
+      is_best: false,
+      rank: null,
+      status_label: hasData ? 'Oceniony' : 'Brak ocen',
+    }
+  })
+
+  const evaluated = variants.filter((v) => v.has_data)
+  const resolvedDisclaimer = disclaimer || 'Oceny są szacunkami modelu AI i mogą się różnić między uruchomieniami. Nie stanowią dowodu statystycznej przewagi.'
+
+  if (evaluated.length === 0) {
+    return {
+      rows,
+      disclaimer: resolvedDisclaimer,
+      summary: {
+        outcome: 'no_data',
+        scoring_direction: 'higher_is_better',
+        scale_min: 1,
+        scale_max: 10,
+        aggregation_method: 'arithmetic_mean',
+        weighted: false,
+        is_comparable: false,
+        is_complete: false,
+        total_criteria_count: totalCriteria,
+        best_variants: [],
+        variants,
+        message: 'Brak wystarczających danych do obliczenia średniej i wskazania najlepszego wariantu.',
+        comparability_note: null,
+        warnings,
+      },
+    }
+  }
+
+  if (evaluated.length === 1) {
+    const sole = evaluated[0]
+    sole.status_label = sole.is_complete
+      ? 'Jedyny oceniony wariant'
+      : `Jedyny oceniony wariant (${sole.available_count}/${sole.total_criteria_count})`
+    return {
+      rows,
+      disclaimer: resolvedDisclaimer,
+      summary: {
+        outcome: 'insufficient_variants',
+        scoring_direction: 'higher_is_better',
+        scale_min: 1,
+        scale_max: 10,
+        aggregation_method: 'arithmetic_mean',
+        weighted: false,
+        is_comparable: false,
+        is_complete: false,
+        total_criteria_count: totalCriteria,
+        best_variants: [],
+        variants,
+        message: `Oceniono tylko jeden wariant (${sole.variant_label}: średnia ${(sole.average_score ?? 0).toFixed(2)} / 10 z ${sole.available_count}/${sole.total_criteria_count} kryteriów) — brak innych ocenionych wariantów do porównania.`,
+        comparability_note: 'Do wskazania najlepszego wariantu potrzebne są co najmniej dwa warianty z dostępnymi ocenami.',
+        warnings,
+      },
+    }
+  }
+
+  const signatureSet = new Set(evaluated.map((v) => JSON.stringify(v.evaluated_criteria)))
+  if (signatureSet.size > 1) {
+    for (const v of evaluated) {
+      v.status_label = v.is_complete
+        ? `Wynik kompletny (${v.available_count}/${v.total_criteria_count})`
+        : `Wynik częściowy (${v.available_count}/${v.total_criteria_count})`
+    }
+    return {
+      rows,
+      disclaimer: resolvedDisclaimer,
+      summary: {
+        outcome: 'incomparable',
+        scoring_direction: 'higher_is_better',
+        scale_min: 1,
+        scale_max: 10,
+        aggregation_method: 'arithmetic_mean',
+        weighted: false,
+        is_comparable: false,
+        is_complete: false,
+        total_criteria_count: totalCriteria,
+        best_variants: [],
+        variants,
+        message: 'Wyniki ewaluacji nie są w pełni porównywalne między wariantami — nie wskazano rozstrzygającego zwycięzcy.',
+        comparability_note: 'Warianty posiadają oceny dla różnej liczby lub różnych zestawów kryteriów. Wyższa średnia oparta na niepełnym zestawie kryteriów nie stanowi rzetelnego rozstrzygnięcia.',
+        warnings,
+      },
+    }
+  }
+
+  const sorted = [...evaluated].sort((a, b) => {
+    const sa = scaledScoresByLabel.get(a.variant_label)!
+    const sb = scaledScoresByLabel.get(b.variant_label)!
+    const diff = sb.scaledSum * sa.count - sa.scaledSum * sb.count
+    if (diff !== 0) return diff > 0 ? 1 : -1
+    return effectiveLabels.indexOf(a.variant_label) - effectiveLabels.indexOf(b.variant_label)
+  })
+
+  const topScaled = scaledScoresByLabel.get(sorted[0].variant_label)!
+  const winners = variants.filter((v) => {
+    if (!v.has_data) return false
+    const sv = scaledScoresByLabel.get(v.variant_label)!
+    return sv.scaledSum * topScaled.count === topScaled.scaledSum * sv.count
+  })
+
+  const allComplete = variants.length > 0 && totalCriteria > 0 && variants.every((v) => v.is_complete)
+  const partialEvaluated = !evaluated.every((v) => v.is_complete)
+  const bestLabels = winners.map((w) => w.variant_label)
+
+  if (winners.length >= 2) {
+    for (const w of winners) {
+      w.is_best = true
+      w.rank = 1
+      w.status_label = 'Najlepszy wariant (remis)'
+    }
+    const phrase = bestLabels.length === 2 ? `${bestLabels[0]} i ${bestLabels[1]}` : bestLabels.join(', ')
+    return {
+      rows,
+      disclaimer: resolvedDisclaimer,
+      summary: {
+        outcome: 'tie',
+        scoring_direction: 'higher_is_better',
+        scale_min: 1,
+        scale_max: 10,
+        aggregation_method: 'arithmetic_mean',
+        weighted: false,
+        is_comparable: true,
+        is_complete: allComplete,
+        total_criteria_count: totalCriteria,
+        best_variants: bestLabels,
+        variants,
+        message: `Remis ex aequo: warianty ${phrase} uzyskały identyczną najwyższą średnią ocenę ${(winners[0].average_score ?? 0).toFixed(2)} / 10 (${winners[0].available_count}/${winners[0].total_criteria_count} kryteriów).`,
+        comparability_note: partialEvaluated
+          ? `Ewaluacja jest częściowa: wszystkie porównane warianty oceniono na tym samym podzbiorze ${evaluated[0].available_count}/${evaluated[0].total_criteria_count} kryteriów.`
+          : null,
+        warnings,
+      },
+    }
+  }
+
+  const winner = winners[0]
+  winner.is_best = true
+  winner.rank = 1
+  winner.status_label = partialEvaluated
+    ? `Najlepszy wariant (częściowe: ${winner.available_count}/${winner.total_criteria_count})`
+    : 'Najlepszy wariant'
+
+  return {
+    rows,
+    disclaimer: resolvedDisclaimer,
+    summary: {
+      outcome: 'winner',
+      scoring_direction: 'higher_is_better',
+      scale_min: 1,
+      scale_max: 10,
+      aggregation_method: 'arithmetic_mean',
+      weighted: false,
+      is_comparable: true,
+      is_complete: allComplete,
+      total_criteria_count: totalCriteria,
+      best_variants: bestLabels,
+      variants,
+      message: `Najlepszy wariant: ${winner.variant_label} ze średnią oceną ${(winner.average_score ?? 0).toFixed(2)} / 10 (${winner.available_count}/${winner.total_criteria_count} kryteriów).`,
+      comparability_note: partialEvaluated
+        ? `Ewaluacja jest częściowa: wszystkie porównane warianty oceniono na tym samym podzbiorze ${evaluated[0].available_count}/${evaluated[0].total_criteria_count} kryteriów.`
+        : null,
+      warnings,
+    },
+  }
+}
+
+function resolveStoredExperimentEvaluation(
+  evaluationJson: string | null,
+  expectedCriteria: string[],
+  variantLabels: string[],
+): ExperimentEvaluateResult | null {
+  if (!evaluationJson) return null
+  const parsed = parseSavedJson<Record<string, unknown>>(evaluationJson)
+  if (!parsed || !Array.isArray(parsed.rows)) return null
+
+  if (parsed.summary && typeof parsed.summary === 'object') {
+    return {
+      rows: parsed.rows as ExperimentScoreRow[],
+      summary: parsed.summary as EvaluationSummary,
+      disclaimer:
+        typeof parsed.disclaimer === 'string'
+          ? parsed.disclaimer
+          : 'Oceny są szacunkami modelu AI i mogą się różnić między uruchomieniami. Nie stanowią dowodu statystycznej przewagi.',
+    }
+  }
+
+  return buildFallbackExperimentEvaluation(
+    parsed.rows,
+    expectedCriteria,
+    variantLabels,
+    typeof parsed.disclaimer === 'string' ? parsed.disclaimer : undefined,
+  )
 }
 
 function isVariantStyle(style: string): style is Variant['style'] {
@@ -632,6 +950,8 @@ function Dashboard({
     return items
   }, []).join(' · ') || ''
 
+  const pairAverages = computeValidPairAverages(scores)
+
   return (
     <div className="page-wrap">
       {error === GEMINI_UNAVAILABLE_MESSAGE && <GeminiErrorToast onClose={() => setError('')} />}
@@ -783,8 +1103,8 @@ function Dashboard({
                   <div className="active-prompt-content">{prompt}</div>
                   {scores && scores.length > 0 && (
                     <div className="active-prompt-score">
-                      <span>Ocena oryginału</span>
-                      <strong>{(scores.reduce((sum, score) => sum + score.original, 0) / scores.length).toFixed(1)} / 10</strong>
+                      <span>Ocena oryginału ({pairAverages.originalCount}/{scores.length})</span>
+                      <strong>{pairAverages.originalAvg !== null ? `${pairAverages.originalAvg.toFixed(1)} / 10` : 'Brak danych'}</strong>
                     </div>
                   )}
                 </div>
@@ -793,8 +1113,8 @@ function Dashboard({
                   <div className="active-prompt-content">{selected.content}</div>
                   {scores && scores.length > 0 && (
                     <div className="active-prompt-score">
-                      <span>Ocena aktywnego promptu</span>
-                      <strong>{(scores.reduce((sum, score) => sum + score.improved, 0) / scores.length).toFixed(1)} / 10</strong>
+                      <span>Ocena aktywnego promptu ({pairAverages.improvedCount}/{scores.length})</span>
+                      <strong>{pairAverages.improvedAvg !== null ? `${pairAverages.improvedAvg.toFixed(1)} / 10` : 'Brak danych'}</strong>
                     </div>
                   )}
                 </div>
@@ -986,6 +1306,14 @@ function HistoryPage({ user, onOpen, onNeedAuth }: { user: User | null; onOpen: 
   )
 }
 
+function getVariantSubtitle(label: string, hasDashboardSeed: boolean): string {
+  if (!hasDashboardSeed) return `Wersja ${label}`
+  if (label === 'V1') return 'Wariant: Krótki'
+  if (label === 'V2') return 'Wariant: Rozbudowany'
+  if (label === 'V3') return 'Wariant: Krok po kroku'
+  return `Wersja ${label}`
+}
+
 function ExperimentsPage({ user, onNeedAuth, seed }: { user: User | null; onNeedAuth: () => void; seed?: ExperimentSeed }) {
   const [items, setItems] = useState<Experiment[]>([])
   const [title, setTitle] = useState(seed?.title || 'Porównanie V1/V2/V3')
@@ -993,7 +1321,9 @@ function ExperimentsPage({ user, onNeedAuth, seed }: { user: User | null; onNeed
   const [v2, setV2] = useState(seed?.v2 || '')
   const [v3, setV3] = useState(seed?.v3 || '')
   const [active, setActive] = useState<Experiment | null>(null)
-  const [rows, setRows] = useState<{ criterion: string; scores: Record<string, number>; feedback: Record<string, string> }[] | null>(null)
+  const [savedSnapshot, setSavedSnapshot] = useState<{ title: string; v1: string; v2: string; v3: string } | null>(null)
+  const [rows, setRows] = useState<ExperimentScoreRow[] | null>(null)
+  const [summary, setSummary] = useState<EvaluationSummary | null>(null)
   const [disclaimer, setDisclaimer] = useState('')
   const [error, setError] = useState('')
   const [loading, setLoading] = useState('')
@@ -1022,6 +1352,20 @@ function ExperimentsPage({ user, onNeedAuth, seed }: { user: User | null; onNeed
     )
   }
 
+  const hasUnsavedChanges = Boolean(
+    active &&
+    savedSnapshot &&
+    (savedSnapshot.v1 !== v1 || savedSnapshot.v2 !== v2 || savedSnapshot.v3 !== v3),
+  )
+
+  const handleVersionChange = (setter: (value: string) => void, nextValue: string) => {
+    setter(nextValue)
+    if (rows !== null || summary !== null) {
+      setRows(null)
+      setSummary(null)
+    }
+  }
+
   const create = async () => {
     setLoading('create')
     setError('')
@@ -1037,7 +1381,10 @@ function ExperimentsPage({ user, onNeedAuth, seed }: { user: User | null; onNeed
         versions,
       })
       setActive(exp)
+      setSavedSnapshot({ title, v1, v2, v3 })
       setRows(null)
+      setSummary(null)
+      setDisclaimer('')
       load()
     } catch (e) {
       setError(errMsg(e))
@@ -1047,19 +1394,92 @@ function ExperimentsPage({ user, onNeedAuth, seed }: { user: User | null; onNeed
   }
 
   const runEval = async () => {
-    if (!active) return
+    if (!active || hasUnsavedChanges) return
     setLoading('eval')
     setError('')
+    setRows(null)
+    setSummary(null)
     try {
       const result = await api.evaluateExperiment(active.id)
       setRows(result.rows)
+      setSummary(result.summary)
       setDisclaimer(result.disclaimer)
       load()
     } catch (e) {
+      setRows(null)
+      setSummary(null)
       setError(errMsg(e))
     } finally {
       setLoading('')
     }
+  }
+
+  const renderSummaryOutcomeBanner = (evalSummary: EvaluationSummary) => {
+    if (evalSummary.outcome === 'winner') {
+      return (
+        <div className="success-banner eval-outcome-banner" role="status">
+          <Trophy size={18} style={{ flex: 'none', marginTop: 1 }} />
+          <div>
+            <strong>{evalSummary.message}</strong>
+            {evalSummary.comparability_note && (
+              <div className="eval-outcome-subnote">{evalSummary.comparability_note}</div>
+            )}
+          </div>
+        </div>
+      )
+    }
+
+    if (evalSummary.outcome === 'tie') {
+      return (
+        <div className="info-banner eval-outcome-banner eval-tie-banner" role="status">
+          <Scale size={18} style={{ flex: 'none', marginTop: 1 }} />
+          <div>
+            <strong>{evalSummary.message}</strong>
+            <div className="eval-outcome-subnote">
+              Wszystkie powyższe warianty osiągnęły identyczną najwyższą średnią — brak arbitralnego rozstrzygnięcia.
+              {evalSummary.comparability_note ? ` ${evalSummary.comparability_note}` : ''}
+            </div>
+          </div>
+        </div>
+      )
+    }
+
+    if (evalSummary.outcome === 'incomparable') {
+      return (
+        <div className="warning-banner eval-outcome-banner" role="status">
+          <AlertTriangle size={18} style={{ flex: 'none', marginTop: 1 }} />
+          <div>
+            <strong>{evalSummary.message}</strong>
+            {evalSummary.comparability_note && (
+              <div className="eval-outcome-subnote">{evalSummary.comparability_note}</div>
+            )}
+          </div>
+        </div>
+      )
+    }
+
+    if (evalSummary.outcome === 'insufficient_variants') {
+      return (
+        <div className="warning-banner eval-outcome-banner" role="status">
+          <Info size={18} style={{ flex: 'none', marginTop: 1 }} />
+          <div>
+            <strong>{evalSummary.message}</strong>
+            {evalSummary.comparability_note && (
+              <div className="eval-outcome-subnote">{evalSummary.comparability_note}</div>
+            )}
+          </div>
+        </div>
+      )
+    }
+
+    return (
+      <div className="warning-banner eval-outcome-banner" role="status">
+        <AlertCircle size={18} style={{ flex: 'none', marginTop: 1 }} />
+        <div>
+          <strong>{evalSummary.message}</strong>
+        </div>
+      </div>
+    )
   }
 
   return (
@@ -1067,7 +1487,21 @@ function ExperimentsPage({ user, onNeedAuth, seed }: { user: User | null; onNeed
       <header className="topbar"><div className="breadcrumbs"><span>PromptLab</span><ChevronRight size={14} /><strong>Testy promptów</strong></div></header>
       <main className="subpage">
         <div className="page-intro"><div><span className="eyebrow">WORKSPACE</span><h1>Testy promptów</h1><p>Porównuj warianty według tych samych kryteriów. Wyniki to szacunki modelu.</p></div></div>
-        {error && <div className="error-banner">{error}</div>}
+        {error && (
+          <div className="error-banner" role="alert">
+            <AlertCircle size={16} style={{ flex: 'none', marginTop: 1 }} />
+            <div style={{ flex: 1 }}>
+              <span>{error}</span>
+              {active && !hasUnsavedChanges && loading !== 'eval' && (
+                <div style={{ marginTop: 8 }}>
+                  <button type="button" className="secondary-button" onClick={runEval}>
+                    <RefreshCw size={13} /> Ponów ewaluację
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
         {seed && <div className="info-banner" role="status">Wszystkie trzy warianty wczytano do pól V1–V3. Aktywny prompt znajduje się w polu {seed.activeSlot}.</div>}
         <section className="editor-card experiment-form-card" aria-label="Formularz testów promptów">
           <div className="section-head compact">
@@ -1087,44 +1521,180 @@ function ExperimentsPage({ user, onNeedAuth, seed }: { user: User | null; onNeed
                 <label className="experiment-field" key={label}>
                   <span className="experiment-version-label">
                     <strong>{label}</strong>
-                    <small>Treść wersji promptu</small>
+                    <small>{getVariantSubtitle(label, Boolean(seed))}</small>
                   </span>
                   <textarea
                     className="form-control experiment-textarea"
                     value={val}
-                    onChange={(e) => setVal(e.target.value)}
+                    onChange={(e) => handleVersionChange(setVal, e.target.value)}
                     aria-label={`${label} — treść promptu`}
                   />
                 </label>
               ))}
             </div>
           </div>
+          {hasUnsavedChanges && (
+            <div className="warning-banner" role="status" style={{ margin: 0 }}>
+              <Info size={16} style={{ flex: 'none', marginTop: 1 }} />
+              <span>Treść wariantów została zmieniona — poprzednie podsumowanie wyczyszczono. Kliknij „Zapisz”, a następnie uruchom nową ocenę.</span>
+            </div>
+          )}
           <div className="experiment-actions">
             <div>
               <strong>Akcje</strong>
               <span>Zapisz i uruchom ocenę przez Gemini</span>
             </div>
             <div className="experiment-action-buttons">
-              <button className="secondary-button" onClick={create} disabled={!!loading}>Zapisz</button>
-              <button className="primary-button" onClick={runEval} disabled={!active || !!loading}>{loading === 'eval' ? 'Oceniam…' : 'Uruchom ocenę'}</button>
+              <button className="secondary-button" onClick={create} disabled={!!loading}>
+                {loading === 'create' ? 'Zapisywanie…' : 'Zapisz'}
+              </button>
+              <button
+                className="primary-button"
+                onClick={runEval}
+                disabled={!active || hasUnsavedChanges || !!loading}
+              >
+                {loading === 'eval' ? 'Oceniam…' : rows ? 'Oceń ponownie' : 'Uruchom ocenę'}
+              </button>
             </div>
           </div>
 
-          {rows && (
+          {loading === 'eval' && (
+            <div className="info-banner" role="status" style={{ margin: 0 }}>
+              <RefreshCw size={16} style={{ flex: 'none', marginTop: 1 }} />
+              <span>Trwa ewaluacja wariantów przez model Gemini… Poprzednie podsumowanie zostało wyczyszczone do czasu zakończenia obliczeń.</span>
+            </div>
+          )}
+
+          {rows && summary && (
             <div className="test-box">
-              <div className="test-tabs"><button className="selected">Porównanie wersji</button></div>
-              <div className="info-banner" style={{ margin: 16 }}>{disclaimer}</div>
+              <div className="test-tabs">
+                <button type="button" className="selected">Podsumowanie i porównanie wersji</button>
+              </div>
+
+              <section className="eval-summary" aria-label="Podsumowanie ewaluacji wariantów">
+                <div className="eval-summary-head">
+                  <div>
+                    <span className="eyebrow">02 / PODSUMOWANIE WYNIKÓW</span>
+                    <h3>Średnia ocena i porównanie wariantów</h3>
+                  </div>
+                  <span className="eval-scale-tag">
+                    Skala {summary.scale_min}–{summary.scale_max} · wyższa ocena = lepszy wynik
+                  </span>
+                </div>
+
+                {renderSummaryOutcomeBanner(summary)}
+
+                <div className="eval-summary-grid">
+                  {summary.variants.map((variant) => {
+                    const isTieBest = variant.is_best && summary.outcome === 'tie'
+                    const isSingleBest = variant.is_best && summary.outcome === 'winner'
+                    const cardClass = [
+                      'eval-variant-card',
+                      isSingleBest ? 'is-best' : '',
+                      isTieBest ? 'is-tie' : '',
+                      variant.has_data && !variant.is_complete ? 'is-partial' : '',
+                      !variant.has_data ? 'is-empty' : '',
+                    ].filter(Boolean).join(' ')
+
+                    return (
+                      <article key={variant.variant_label} className={cardClass}>
+                        <div className="eval-variant-top">
+                          <div>
+                            <strong className="eval-variant-name">{variant.variant_label}</strong>
+                            <span className="eval-variant-subtitle">
+                              {getVariantSubtitle(variant.variant_label, Boolean(seed))}
+                            </span>
+                          </div>
+                          {isSingleBest && (
+                            <span className="eval-badge eval-badge-best">
+                              <Trophy size={12} /> Najlepszy wariant
+                            </span>
+                          )}
+                          {isTieBest && (
+                            <span className="eval-badge eval-badge-tie">
+                              <Award size={12} /> Najlepszy wariant (remis)
+                            </span>
+                          )}
+                          {!variant.has_data && (
+                            <span className="eval-badge eval-badge-empty">Brak ocen</span>
+                          )}
+                          {variant.has_data && !variant.is_best && !variant.is_complete && (
+                            <span className="eval-badge eval-badge-partial">Ewaluacja częściowa</span>
+                          )}
+                          {variant.has_data && !variant.is_best && variant.is_complete && (
+                            <span className="eval-badge eval-badge-complete">Kompletna</span>
+                          )}
+                        </div>
+
+                        <div className="eval-variant-score-block">
+                          {variant.has_data && variant.average_score !== null ? (
+                            <>
+                              <div className="eval-variant-average">
+                                <strong>{variant.average_score.toFixed(2)}</strong>
+                                <span>/ {summary.scale_max}</span>
+                              </div>
+                              <div className="eval-variant-meta">
+                                Uwzględnione oceny: <strong>{variant.available_count} / {variant.total_criteria_count}</strong> kryteriów
+                              </div>
+                              <div className="eval-variant-completeness">
+                                {variant.is_complete
+                                  ? 'Kompletność: pełna ewaluacja wszystkich kryteriów.'
+                                  : `Ewaluacja nie jest kompletna (brak ocen dla: ${variant.missing_criteria.join(', ')}).`}
+                              </div>
+                            </>
+                          ) : (
+                            <>
+                              <div className="eval-variant-no-data">
+                                Brak wystarczających danych do obliczenia średniej
+                              </div>
+                              <div className="eval-variant-meta">
+                                Uwzględnione oceny: <strong>0 / {variant.total_criteria_count}</strong> kryteriów
+                              </div>
+                            </>
+                          )}
+                        </div>
+                      </article>
+                    )
+                  })}
+                </div>
+
+                {summary.warnings.length > 0 && (
+                  <div className="eval-warnings" role="note">
+                    <strong>Uwagi walidacji danych ({summary.warnings.length}):</strong>
+                    <ul>
+                      {summary.warnings.map((w, idx) => (
+                        <li key={`${idx}-${w}`}>{w}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+              </section>
+
+              <div className="info-banner" style={{ margin: '0 22px 12px' }}>{disclaimer}</div>
               <div className="test-table">
                 <div className="test-header"><span>KRYTERIUM</span><b>V1</b><b>V2</b><b>V3</b></div>
                 {rows.map((r) => {
-                  const vals = ['V1', 'V2', 'V3'].map((k) => r.scores[k])
-                  const best = Math.max(...vals.filter((n) => typeof n === 'number'))
+                  const validVals = CANONICAL_VERSION_LABELS
+                    .map((k) => r.scores[k])
+                    .filter(isValidScore)
+                  const best = validVals.length > 0 ? Math.max(...validVals) : null
                   return (
                     <div className="test-row" key={r.criterion}>
                       <span>{r.criterion}</span>
-                      {['V1', 'V2', 'V3'].map((k) => (
-                        <span key={k} className={r.scores[k] === best ? 'best' : ''}>{r.scores[k] ?? '—'}</span>
-                      ))}
+                      {CANONICAL_VERSION_LABELS.map((k) => {
+                        const score = r.scores[k]
+                        const hasScore = isValidScore(score)
+                        const isRowBest = hasScore && best !== null && score === best
+                        return (
+                          <span
+                            key={k}
+                            className={isRowBest ? 'best' : !hasScore ? 'missing-score' : ''}
+                            title={r.feedback?.[k] || (!hasScore ? 'Brak oceny dla tego kryterium' : undefined)}
+                          >
+                            {hasScore ? score : '—'}
+                          </span>
+                        )
+                      })}
                     </div>
                   )
                 })}
@@ -1141,13 +1711,24 @@ function ExperimentsPage({ user, onNeedAuth, seed }: { user: User | null; onNeed
                 <p>{new Date(item.created_at).toLocaleString('pl-PL')} · {item.versions.length} wersje</p>
               </div>
               <button className="secondary-button" onClick={() => {
+                const nextV1 = item.versions.find((v) => v.label === 'V1')?.content || ''
+                const nextV2 = item.versions.find((v) => v.label === 'V2')?.content || ''
+                const nextV3 = item.versions.find((v) => v.label === 'V3')?.content || ''
+                const resolvedEval = resolveStoredExperimentEvaluation(
+                  item.evaluation_json,
+                  item.criteria,
+                  item.versions.map((v) => v.label),
+                )
                 setActive(item)
                 setTitle(item.title)
-                setV1(item.versions.find((v) => v.label === 'V1')?.content || '')
-                setV2(item.versions.find((v) => v.label === 'V2')?.content || '')
-                setV3(item.versions.find((v) => v.label === 'V3')?.content || '')
-                setRows(item.evaluation_json ? JSON.parse(item.evaluation_json).rows : null)
-                setDisclaimer(item.evaluation_json ? JSON.parse(item.evaluation_json).disclaimer : '')
+                setV1(nextV1)
+                setV2(nextV2)
+                setV3(nextV3)
+                setSavedSnapshot({ title: item.title, v1: nextV1, v2: nextV2, v3: nextV3 })
+                setError('')
+                setRows(resolvedEval ? resolvedEval.rows : null)
+                setSummary(resolvedEval ? resolvedEval.summary : null)
+                setDisclaimer(resolvedEval ? resolvedEval.disclaimer : '')
               }}>Otwórz</button>
               <button className="icon-button" onClick={async () => { await api.deleteExperiment(item.id); load() }} aria-label="Usuń"><Trash2 size={16} /></button>
             </div>

@@ -156,6 +156,59 @@ export type EvalScore = {
   note?: string | null
 }
 
+export type SummaryOutcome =
+  | 'winner'
+  | 'tie'
+  | 'no_data'
+  | 'insufficient_variants'
+  | 'incomparable'
+
+export type VariantSummary = {
+  variant_label: string
+  average_score: number | null
+  exact_numerator: number | null
+  exact_denominator: number | null
+  available_count: number
+  total_criteria_count: number
+  completeness_ratio: number
+  is_complete: boolean
+  has_data: boolean
+  evaluated_criteria: string[]
+  missing_criteria: string[]
+  is_best: boolean
+  rank: number | null
+  status_label: string
+}
+
+export type EvaluationSummary = {
+  outcome: SummaryOutcome
+  scoring_direction: 'higher_is_better'
+  scale_min: number
+  scale_max: number
+  aggregation_method: 'arithmetic_mean'
+  weighted: boolean
+  is_comparable: boolean
+  is_complete: boolean
+  total_criteria_count: number
+  best_variants: string[]
+  variants: VariantSummary[]
+  message: string
+  comparability_note: string | null
+  warnings: string[]
+}
+
+export type ExperimentScoreRow = {
+  criterion: string
+  scores: Record<string, number | null>
+  feedback: Record<string, string>
+}
+
+export type ExperimentEvaluateResult = {
+  rows: ExperimentScoreRow[]
+  summary: EvaluationSummary
+  disclaimer: string
+}
+
 export const api = {
   health: () =>
     request<{ status: string; gemini_configured: boolean; smtp_configured?: boolean }>('/health'),
@@ -237,8 +290,8 @@ export const api = {
   deleteExperiment: (id: number) =>
     request<{ message: string }>(`/api/experiments/${id}`, { method: 'DELETE' }),
   evaluateExperiment: (id: number) =>
-    request<{
-      rows: { criterion: string; scores: Record<string, number>; feedback: Record<string, string> }[]
-      disclaimer: string
-    }>(`/api/experiments/${id}/evaluate`, { method: 'POST', body: '{}' }),
+    request<ExperimentEvaluateResult>(`/api/experiments/${id}/evaluate`, {
+      method: 'POST',
+      body: '{}',
+    }),
 }
