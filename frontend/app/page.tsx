@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import {
   AlertCircle, AlertTriangle, ArrowRight, Award, BarChart3, BookOpen, Check, CheckCircle2,
   ChevronDown, ChevronRight, Copy, Eye, EyeOff, History, Info, KeyRound, Lightbulb, LogOut,
@@ -19,26 +19,92 @@ const navItems = [
   { id: 'history', label: 'Historia', icon: History },
   { id: 'tests', label: 'Testy promptów', icon: TestTube2 },
   { id: 'settings', label: 'Ustawienia', icon: Settings },
-]
+] as const
 
 const CATEGORIES = ['Marketing', 'Pisanie', 'Programowanie', 'Edukacja', 'Produktywność', 'Tłumaczenie', 'Prezentacje', 'Planowanie', 'Inne']
 const GEMINI_UNAVAILABLE_MESSAGE = 'Gemini jest chwilowo niedostępne. Spróbuj ponownie później.'
 const CANONICAL_VERSION_LABELS = ['V1', 'V2', 'V3'] as const
 
+type AppView = 'landing' | 'app' | 'auth' | 'forgot-password'
+type AppPage = (typeof navItems)[number]['id']
+type AuthMode = 'login' | 'register' | 'forgot'
+type ToastType = 'success' | 'error' | 'warning' | 'info'
+type ToastMessage = { id: number; type: ToastType; message: string }
 type OpStatus = 'idle' | 'submitting' | 'success' | 'validation_error' | 'auth_error' | 'server_error' | 'network_error'
 type ExperimentSeed = { title: string; v1: string; v2: string; v3: string; activeSlot: 'V1' | 'V2' | 'V3' }
 type ExactScaledScore = { scaledSum: number; count: number }
+type SavedDashboardEvaluation = {
+  scores?: EvalScore[]
+  disclaimer?: string
+  improved_prompt?: string
+  refined_style?: Variant['style']
+}
 
-function Logo({ onHome }: { onHome?: () => void } = {}) {
+const VALID_PAGES: AppPage[] = ['dashboard', 'examples', 'history', 'tests', 'settings']
+
+function parseLocationState(): { view: AppView | null; page: AppPage; authMode: 'login' | 'register' } {
+  if (typeof window === 'undefined') {
+    return { view: null, page: 'dashboard', authMode: 'login' }
+  }
+  const params = new URLSearchParams(window.location.search)
+  const rawView = params.get('view')
+  const rawPage = params.get('page')
+  const rawMode = params.get('mode')
+
+  const page: AppPage = VALID_PAGES.includes(rawPage as AppPage) ? (rawPage as AppPage) : 'dashboard'
+  const authMode: 'login' | 'register' = rawMode === 'register' ? 'register' : 'login'
+
+  if (rawView === 'landing' || rawView === 'app' || rawView === 'auth' || rawView === 'forgot-password') {
+    return { view: rawView, page, authMode }
+  }
+  if (rawPage && VALID_PAGES.includes(rawPage as AppPage)) {
+    return { view: 'app', page, authMode }
+  }
+  return { view: null, page, authMode }
+}
+
+function buildUrlForState(view: AppView, page: AppPage, authMode: 'login' | 'register' = 'login'): string {
+  if (view === 'landing') {
+    return '/'
+  }
+  const params = new URLSearchParams()
+  if (view === 'forgot-password') {
+    params.set('view', 'forgot-password')
+    return `/?${params.toString()}`
+  }
+  if (view === 'auth') {
+    params.set('view', 'auth')
+    if (authMode === 'register') {
+      params.set('mode', 'register')
+    }
+    return `/?${params.toString()}`
+  }
+  params.set('view', 'app')
+  params.set('page', page)
+  return `/?${params.toString()}`
+}
+
+function Logo({ onHome, compact = false }: { onHome?: () => void; compact?: boolean }) {
   const content = (
     <>
       <span className="brand-mark"><Sparkles size={15} /></span>
       <span>Prompt<span className="brand-accent">Lab</span></span>
     </>
   )
+  const compactStyle = compact ? { paddingLeft: 0, paddingRight: 0 } : undefined
   return onHome
-    ? <button type="button" className="brand brand-home-button" onClick={onHome} aria-label="Przejdź na stronę startową">{content}</button>
-    : <div className="brand">{content}</div>
+    ? (
+      <button
+        type="button"
+        className="brand brand-home-button"
+        style={compactStyle}
+        onClick={onHome}
+        aria-label="Przejdź na stronę startową PromptLab"
+      >
+        {content}
+      </button>
+    )
+    : <div className="brand" style={compactStyle}>{content}</div>
 }
 
 function errMsg(e: unknown) {
@@ -227,7 +293,7 @@ function buildFallbackExperimentEvaluation(
         best_variants: [],
         variants,
         message: `Oceniono tylko jeden wariant (${sole.variant_label}: średnia ${(sole.average_score ?? 0).toFixed(2)} / 10 z ${sole.available_count}/${sole.total_criteria_count} kryteriów) — brak innych ocenionych wariantów do porównania.`,
-        comparability_note: 'Do wskazania najlepszego wariantu potrzebne są co najmniej dwa warianty z dostępnymi ocenami.',
+        comparability_note: 'Do wskazania najlepszego wariantu potrzebne są co najmniej dwa wariantów z dostępnymi ocenami.',
         warnings,
       },
     }
@@ -381,27 +447,55 @@ function hasVariantStyle(
   return isVariantStyle(variant.style)
 }
 
-function GeminiErrorToast({ onClose }: { onClose: () => void }) {
+function ToastItem({ toast, onDismiss }: { toast: ToastMessage; onDismiss: (id: number) => void }) {
   const [isClosing, setIsClosing] = useState(false)
 
   useEffect(() => {
-    const timer = window.setTimeout(() => setIsClosing(true), 6000)
+    const timer = window.setTimeout(() => setIsClosing(true), 5000)
     return () => window.clearTimeout(timer)
   }, [])
 
   useEffect(() => {
     if (!isClosing) return
-    const timer = window.setTimeout(onClose, 180)
+    const timer = window.setTimeout(() => onDismiss(toast.id), 180)
     return () => window.clearTimeout(timer)
-  }, [isClosing, onClose])
+  }, [isClosing, onDismiss, toast.id])
+
+  const Icon =
+    toast.type === 'success'
+      ? CheckCircle2
+      : toast.type === 'warning'
+        ? AlertTriangle
+        : toast.type === 'info'
+          ? Info
+          : AlertCircle
 
   return (
-    <div className={`gemini-error-toast${isClosing ? ' is-closing' : ''}`} role="alert">
-      <AlertCircle size={17} aria-hidden="true" />
-      <span>{GEMINI_UNAVAILABLE_MESSAGE}</span>
-      <button type="button" className="gemini-error-toast-close" onClick={() => setIsClosing(true)} aria-label="Zamknij powiadomienie">
-        <X size={17} />
+    <div
+      className={`toast-item is-${toast.type}${isClosing ? ' is-closing' : ''}`}
+      role={toast.type === 'error' ? 'alert' : 'status'}
+    >
+      <Icon size={17} aria-hidden="true" />
+      <div className="toast-body">{toast.message}</div>
+      <button
+        type="button"
+        className="toast-close"
+        onClick={() => setIsClosing(true)}
+        aria-label="Zamknij powiadomienie"
+      >
+        <X size={16} />
       </button>
+    </div>
+  )
+}
+
+function ToastContainer({ toasts, onDismiss }: { toasts: ToastMessage[]; onDismiss: (id: number) => void }) {
+  if (toasts.length === 0) return null
+  return (
+    <div className="toast-container" aria-live="polite" aria-label="Powiadomienia">
+      {toasts.map((toast) => (
+        <ToastItem key={toast.id} toast={toast} onDismiss={onDismiss} />
+      ))}
     </div>
   )
 }
@@ -439,8 +533,8 @@ function evaluatePasswordRules(password: string, confirmPassword: string, curren
 function Sidebar({
   page, setPage, onNew, open, onClose, user, onLogout, onLogin, onHome,
 }: {
-  page: string
-  setPage: (p: string) => void
+  page: AppPage
+  setPage: (p: AppPage) => void
   onNew: () => void
   open: boolean
   onClose: () => void
@@ -450,18 +544,24 @@ function Sidebar({
   onHome: () => void
 }) {
   return (
-    <aside className={`sidebar ${open ? 'open' : ''}`}>
+    <aside id="workspace-sidebar" className={`sidebar ${open ? 'open' : ''}`}>
       <div className="sidebar-main">
         <div>
           <Logo onHome={onHome} />
-          <button className="new-button" onClick={() => { onNew(); onClose() }}>
+          <button type="button" className="new-button" onClick={() => { onNew(); onClose() }}>
             <Plus size={16} /> Nowy prompt
           </button>
         </div>
         <nav className="side-nav" aria-label="Główna nawigacja">
           <span className="nav-label">WORKSPACE</span>
           {navItems.map(({ id, label, icon: Icon }) => (
-            <button key={id} onClick={() => { setPage(id); onClose() }} className={`nav-item ${page === id ? 'active' : ''}`}>
+            <button
+              type="button"
+              key={id}
+              onClick={() => { setPage(id); onClose() }}
+              className={`nav-item ${page === id ? 'active' : ''}`}
+              aria-current={page === id ? 'page' : undefined}
+            >
               <Icon size={17} />{label}
             </button>
           ))}
@@ -484,7 +584,12 @@ function Sidebar({
             <strong>{user?.display_name || 'Gość'}</strong>
             <small>{user ? user.email : 'Bez konta'}</small>
           </div>
-          <button className="profile-action" onClick={user ? onLogout : onLogin} aria-label={user ? 'Wyloguj' : 'Zaloguj'}>
+          <button
+            type="button"
+            className="profile-action"
+            onClick={user ? onLogout : onLogin}
+            aria-label={user ? 'Wyloguj' : 'Zaloguj'}
+          >
             {user ? <LogOut size={16} /> : <ArrowRight size={16} />}
           </button>
         </div>
@@ -494,19 +599,30 @@ function Sidebar({
 }
 
 function VariantCard({
-  variant, selected, onSelect,
+  variant, selected, onSelect, onNotify,
 }: {
   variant: Variant
   selected: boolean
   onSelect: () => void
+  onNotify: (type: ToastType, message: string) => void
 }) {
   const [expanded, setExpanded] = useState(false)
   const [copied, setCopied] = useState(false)
+
   const copy = async () => {
-    await navigator.clipboard?.writeText(variant.content)
-    setCopied(true)
-    setTimeout(() => setCopied(false), 1200)
+    try {
+      if (!navigator.clipboard?.writeText) {
+        throw new Error('Kopiowanie do schowka jest niedostępne w tej przeglądarce.')
+      }
+      await navigator.clipboard.writeText(variant.content)
+      setCopied(true)
+      onNotify('success', `Skopiowano wariant „${variant.name}” do schowka.`)
+      window.setTimeout(() => setCopied(false), 1200)
+    } catch (err) {
+      onNotify('error', `Nie udało się skopiować wariantu: ${errMsg(err)}`)
+    }
   }
+
   return (
     <article className={`variant ${selected ? 'selected featured' : ''}`}>
       <div className="variant-top">
@@ -514,38 +630,91 @@ function VariantCard({
           <div className="variant-title">{variant.name}{selected && <span className="recommended">WYBRANY</span>}</div>
           <p>{variant.explanation}</p>
         </div>
-        <button className="icon-button" onClick={() => setExpanded(!expanded)} aria-label={expanded ? 'Zwiń' : 'Rozwiń'}>
+        <button
+          type="button"
+          className="icon-button"
+          onClick={() => setExpanded(!expanded)}
+          aria-expanded={expanded}
+          aria-label={expanded ? 'Zwiń treść wariantu' : 'Rozwiń treść wariantu'}
+        >
           {expanded ? <ChevronDown size={16} /> : <ChevronRight size={16} />}
         </button>
       </div>
       <div className={`variant-text ${expanded ? 'expanded' : ''}`}>{variant.content}</div>
       <div className="variant-actions">
-        <button className="secondary-button" onClick={copy}>{copied ? <Check size={14} /> : <Copy size={14} />} {copied ? 'Skopiowano' : 'Kopiuj'}</button>
-        <button className="use-button" onClick={onSelect}>Użyj tego wariantu <ArrowRight size={14} /></button>
+        <button type="button" className="secondary-button" onClick={copy}>
+          {copied ? <Check size={14} /> : <Copy size={14} />} {copied ? 'Skopiowano' : 'Kopiuj'}
+        </button>
+        <button type="button" className="use-button" onClick={onSelect}>
+          Użyj tego wariantu <ArrowRight size={14} />
+        </button>
       </div>
     </article>
   )
 }
 
 function AuthView({
-  onSuccess, onCancel,
+  initialMode = 'login',
+  onModeChange,
+  onSuccess,
+  onCancel,
+  onHome,
+  onNotify,
 }: {
+  initialMode?: AuthMode
+  onModeChange?: (mode: AuthMode) => void
   onSuccess: (user: User) => void
   onCancel: () => void
+  onHome: () => void
+  onNotify: (type: ToastType, message: string) => void
 }) {
-  const [mode, setMode] = useState<'login' | 'register'>('login')
+  const [mode, setMode] = useState<AuthMode>(initialMode)
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
   const [showPassword, setShowPassword] = useState(false)
   const [displayName, setDisplayName] = useState('')
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
+  const [forgotMessage, setForgotMessage] = useState('')
+
+  useEffect(() => {
+    setMode(initialMode)
+    setError('')
+    setForgotMessage('')
+  }, [initialMode])
+
+  const switchMode = (nextMode: AuthMode) => {
+    setMode(nextMode)
+    setError('')
+    setForgotMessage('')
+    onModeChange?.(nextMode)
+  }
 
   const rules = evaluatePasswordRules(password, password, '', email)
 
   const submit = async (e: FormEvent) => {
     e.preventDefault()
     setError('')
+
+    if (mode === 'forgot') {
+      const cleanedEmail = email.trim()
+      if (!cleanedEmail) {
+        setError('Podaj adres e-mail powiązany z kontem.')
+        return
+      }
+      setLoading(true)
+      try {
+        const res = await api.forgotPassword({ email: cleanedEmail })
+        setForgotMessage(res.message)
+        onNotify('success', 'Wysłano instrukcję resetowania hasła.')
+      } catch (err) {
+        setError(errMsg(err))
+      } finally {
+        setLoading(false)
+      }
+      return
+    }
+
     if (mode === 'register') {
       if (!rules.minLength || !rules.maxBytes || !rules.hasLower || !rules.hasUpper || !rules.hasDigitOrSymbol) {
         setError('Hasło musi mieć 8–72 bajtów oraz zawierać małą literę, wielką literę i cyfrę lub znak specjalny.')
@@ -564,10 +733,9 @@ function AuthView({
         : api.register({ email, password, display_name: displayName }))
       const session = await api.session()
       if (!session.authenticated || !session.user) {
-        throw new Error(
-          'Logowanie nie utrwaliło sesji. Upewnij się, że frontend korzysta z proxy /api (BACKEND_URL), a nie z innego hosta niż strona.',
-        )
+        throw new Error('Logowanie nie utrwaliło sesji. Odśwież stronę i spróbuj ponownie.')
       }
+      onNotify('success', mode === 'login' ? 'Zalogowano pomyślnie.' : 'Konto zostało utworzone.')
       onSuccess(session.user)
     } catch (err) {
       setError(errMsg(err))
@@ -579,41 +747,86 @@ function AuthView({
   return (
     <div className="page-wrap">
       <header className="topbar">
-        <div className="breadcrumbs"><span>PromptLab</span><ChevronRight size={14} /><strong>Konto</strong></div>
-        <button className="text-button" onClick={onCancel}>Wróć</button>
+        <div className="breadcrumbs">
+          <Logo onHome={onHome} compact />
+          <ChevronRight size={14} />
+          <strong>{mode === 'forgot' ? 'Resetowanie hasła' : mode === 'register' ? 'Rejestracja' : 'Logowanie'}</strong>
+        </div>
+        <button type="button" className="text-button" onClick={onCancel}>Wróć</button>
       </header>
       <form className="auth-card" onSubmit={submit}>
-        <h1>{mode === 'login' ? 'Zaloguj się' : 'Utwórz konto'}</h1>
-        <p>Sesja jest przechowywana w bezpiecznym cookie HttpOnly.</p>
+        <h1>
+          {mode === 'forgot'
+            ? 'Nie pamiętasz hasła?'
+            : mode === 'login'
+              ? 'Zaloguj się'
+              : 'Utwórz konto'}
+        </h1>
+        <p>
+          {mode === 'forgot'
+            ? 'Podaj swój adres e-mail. Jeśli jest powiązany z kontem, wyślemy jednorazowy link oraz kod do ustawienia nowego hasła.'
+            : 'Zaloguj się, aby zapisywać historię promptów, warianty oraz wyniki porównań.'}
+        </p>
+
         {mode === 'register' && (
           <label>Imię lub nazwa
-            <input value={displayName} onChange={(e) => setDisplayName(e.target.value)} required minLength={2} maxLength={120} />
+            <input
+              value={displayName}
+              onChange={(e) => setDisplayName(e.target.value)}
+              required
+              minLength={2}
+              maxLength={120}
+              autoComplete="name"
+            />
           </label>
         )}
+
         <label>E-mail
-          <input type="email" value={email} onChange={(e) => setEmail(e.target.value)} required />
+          <input
+            type="email"
+            value={email}
+            onChange={(e) => setEmail(e.target.value)}
+            required
+            autoComplete="email"
+          />
         </label>
-        <label>Hasło
-          <div className="password-field-wrap">
-            <input
-              type={showPassword ? 'text' : 'password'}
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              required
-              minLength={8}
-              maxLength={128}
-              autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
-            />
+
+        {mode !== 'forgot' && (
+          <label>Hasło
+            <div className="password-field-wrap">
+              <input
+                type={showPassword ? 'text' : 'password'}
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                required
+                minLength={8}
+                maxLength={128}
+                autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
+              />
+              <button
+                type="button"
+                className="password-toggle-btn"
+                onClick={() => setShowPassword((prev) => !prev)}
+                aria-label={showPassword ? 'Ukryj hasło' : 'Pokaż hasło'}
+              >
+                {showPassword ? <EyeOff size={16} /> : <Eye size={16} />}
+              </button>
+            </div>
+          </label>
+        )}
+
+        {mode === 'login' && (
+          <div className="auth-forgot-row">
             <button
               type="button"
-              className="password-toggle-btn"
-              onClick={() => setShowPassword((prev) => !prev)}
-              aria-label={showPassword ? 'Ukryj hasło' : 'Pokaż hasło'}
+              className="auth-link-button"
+              onClick={() => switchMode('forgot')}
             >
-              {showPassword ? <EyeOff size={16} /> : <Eye size={16} />}
+              Nie pamiętasz hasła?
             </button>
           </div>
-        </label>
+        )}
+
         {mode === 'register' && (
           <div className="password-rules" style={{ marginBottom: 14 }}>
             <span className={`password-rule ${rules.minLength && rules.maxBytes ? 'ok' : 'pending'}`}>
@@ -627,15 +840,40 @@ function AuthView({
             </span>
           </div>
         )}
-        {error && <div className="error-banner"><AlertCircle size={16} /><span>{error}</span></div>}
+
+        {error && <div className="error-banner" role="alert"><AlertCircle size={16} /><span>{error}</span></div>}
+
+        {forgotMessage && (
+          <div className="success-banner" role="status">
+            <CheckCircle2 size={16} style={{ flex: 'none', marginTop: 1 }} />
+            <div>
+              <span>{forgotMessage}</span>
+              <div style={{ marginTop: 8 }}>
+                <a className="secondary-button" href="/reset-password">
+                  Mam już kod resetowania
+                </a>
+              </div>
+            </div>
+          </div>
+        )}
+
         <button className="primary-button" type="submit" disabled={loading} style={{ width: '100%' }}>
-          {loading ? 'Proszę czekać…' : mode === 'login' ? 'Zaloguj' : 'Zarejestruj'}
+          {loading
+            ? 'Proszę czekać…'
+            : mode === 'forgot'
+              ? 'Wyślij instrukcję resetu hasła'
+              : mode === 'login'
+                ? 'Zaloguj'
+                : 'Zarejestruj'}
         </button>
+
         <div className="auth-switch">
-          {mode === 'login' ? (
-            <>Nie masz konta? <button type="button" onClick={() => { setMode('register'); setError('') }}>Zarejestruj się</button></>
+          {mode === 'forgot' ? (
+            <>Pamiętasz hasło? <button type="button" onClick={() => switchMode('login')}>Wróć do logowania</button></>
+          ) : mode === 'login' ? (
+            <>Nie masz konta? <button type="button" onClick={() => switchMode('register')}>Zarejestruj się</button></>
           ) : (
-            <>Masz już konto? <button type="button" onClick={() => { setMode('login'); setError('') }}>Zaloguj się</button></>
+            <>Masz już konto? <button type="button" onClick={() => switchMode('login')}>Zaloguj się</button></>
           )}
         </div>
       </form>
@@ -647,7 +885,7 @@ function Landing({
   onEnter, onAuth, notice, user,
 }: {
   onEnter: (seed?: { prompt: string; category: string }) => void
-  onAuth: () => void
+  onAuth: (initialMode?: 'login' | 'register') => void
   notice?: string
   user: User | null
 }) {
@@ -668,14 +906,23 @@ function Landing({
     <div className="landing">
       <header className="landing-nav">
         <Logo />
-        <nav>
+        <nav aria-label="Nawigacja strony głównej">
           <a href="#how">Jak to działa</a>
           <a href="#features">Możliwości</a>
           <a href="#examples">Przykład</a>
         </nav>
         <div className="landing-actions">
-          {!user && <button className="text-button landing-login-button" onClick={onAuth}>Zaloguj się</button>}
-          <button className="primary-button" onClick={() => onEnter()}>
+          {!user && (
+            <>
+              <button type="button" className="text-button landing-login-button" onClick={() => onAuth('login')}>
+                Zaloguj się
+              </button>
+              <button type="button" className="secondary-button" onClick={() => onAuth('register')}>
+                Zarejestruj się
+              </button>
+            </>
+          )}
+          <button type="button" className="primary-button" onClick={() => onEnter()}>
             {user ? 'Przejdź do Dashboardu' : 'Otwórz workspace'} <ArrowRight size={15} />
           </button>
         </div>
@@ -692,12 +939,17 @@ function Landing({
           PromptLab pomaga zamieniać niejasne szkice w precyzyjne instrukcje dla modeli AI.
           Analiza i warianty powstają przez backend z Google Gemini — nie są hardcodowane.
         </p>
-        <div className="landing-editor" id="examples">
+        <div className="landing-editor">
           <div className="landing-editor-head">
             <span>Twój szkic promptu</span>
-            <span className="landing-demo">TRYB GOŚCIA</span>
+            <span className="landing-demo">{user ? 'KONTO AKTYWNE' : 'TRYB GOŚCIA'}</span>
           </div>
-          <textarea value={prompt} onChange={(e) => setPrompt(e.target.value)} aria-label="Szkic promptu" />
+          <textarea
+            value={prompt}
+            onChange={(e) => setPrompt(e.target.value)}
+            aria-label="Szkic promptu"
+            placeholder="Np. Napisz maila do klienta z prośbą o akceptację wyceny projektu…"
+          />
           <div className="landing-editor-foot">
             <select
               value={category}
@@ -710,7 +962,7 @@ function Landing({
               <option value="">Wybierz kategorię</option>
               {CATEGORIES.map((c) => <option key={c}>{c}</option>)}
             </select>
-            <button className="primary-button" onClick={startWithPrompt}>
+            <button type="button" className="primary-button" onClick={startWithPrompt}>
               Ulepsz prompt <Wand2 size={15} />
             </button>
           </div>
@@ -719,7 +971,7 @@ function Landing({
         <div className="info-banner" style={{ maxWidth: 690, margin: '16px auto 0', textAlign: 'left' }}>
           W trybie gościa możesz przejść pełny workflow. Historia i eksperymenty zapisują się dopiero po zalogowaniu.
         </div>
-        <div className="transform">
+        <div className="transform" id="examples">
           <div>
             <span>SŁABY PROMPT</span>
             <p>„Napisz ciekawy post o produktywności”</p>
@@ -746,7 +998,7 @@ function Landing({
 }
 
 function Dashboard({
-  user, seed, restoredSession, onNeedAuth, onTestPrompt, onHome,
+  user, seed, restoredSession, onNeedAuth, onTestPrompt, onHome, onNotify,
 }: {
   user: User | null
   seed?: { prompt: string; category: string } | null
@@ -754,18 +1006,50 @@ function Dashboard({
   onNeedAuth: () => void
   onTestPrompt: (variants: Variant[], activeVariant: Variant) => void
   onHome: () => void
+  onNotify: (type: ToastType, message: string) => void
 }) {
   const savedAnalysis = parseSavedJson<AnalysisResult>(restoredSession?.analysis_json || null)
-  const savedAnswers = parseSavedJson<{ question: string; answer: string }[]>(restoredSession?.clarifying_json || null)
-  const savedEvaluation = parseSavedJson<{ scores: EvalScore[]; disclaimer?: string }>(restoredSession?.evaluation_json || null)
-  const savedVariants: Variant[] = (restoredSession?.variants || [])
-    .filter(hasVariantStyle)
-    .map(({ id, ...variant }) => variant)
+  const rawSavedAnswers = parseSavedJson<{ question: string; answer: string }[]>(restoredSession?.clarifying_json || null)
+  const savedAnswers = Array.isArray(rawSavedAnswers) ? rawSavedAnswers : null
+  const savedEvaluation = parseSavedJson<SavedDashboardEvaluation>(restoredSession?.evaluation_json || null)
+
+  const initialVariantIds: Partial<Record<Variant['style'], number>> = {}
+  const baseSavedVariants: Variant[] = []
+  for (const v of restoredSession?.variants || []) {
+    if (hasVariantStyle(v)) {
+      initialVariantIds[v.style] = v.id
+      const { id: _id, ...variantData } = v
+      baseSavedVariants.push(variantData)
+    }
+  }
+
+  const savedVariants: Variant[] = baseSavedVariants.map((variant) => {
+    if (
+      savedEvaluation?.refined_style === variant.style &&
+      typeof savedEvaluation.improved_prompt === 'string' &&
+      savedEvaluation.improved_prompt.trim()
+    ) {
+      return { ...variant, content: savedEvaluation.improved_prompt }
+    }
+    return variant
+  })
+
   const selectedStyle = restoredSession?.variants.find((variant) => variant.id === restoredSession?.selected_variant_id)?.style
   const initialSelected = savedVariants.find((variant) => variant.style === selectedStyle)
     || savedVariants[1]
     || savedVariants[0]
     || null
+  const initialModified = new Set<Variant['style']>()
+  if (
+    savedEvaluation?.refined_style &&
+    typeof savedEvaluation.improved_prompt === 'string' &&
+    savedEvaluation.improved_prompt.trim()
+  ) {
+    initialModified.add(savedEvaluation.refined_style)
+  }
+
+  const hasSavedScores = Boolean(savedEvaluation?.scores && savedEvaluation.scores.length > 0)
+
   const [prompt, setPrompt] = useState(restoredSession?.original_prompt || seed?.prompt || '')
   const [category, setCategory] = useState(restoredSession?.category || seed?.category || '')
   const [context, setContext] = useState(restoredSession?.context || '')
@@ -774,24 +1058,71 @@ function Dashboard({
   const [skippedQuestions, setSkippedQuestions] = useState(false)
   const [variants, setVariants] = useState<Variant[]>(savedVariants)
   const [selected, setSelected] = useState<Variant | null>(initialSelected)
-  const [modifiedStyles, setModifiedStyles] = useState<Set<Variant['style']>>(new Set())
-  const [showComparison, setShowComparison] = useState(Boolean(savedEvaluation?.scores?.length))
+  const [variantIdsByStyle, setVariantIdsByStyle] = useState<Partial<Record<Variant['style'], number>>>(initialVariantIds)
+  const [modifiedStyles, setModifiedStyles] = useState<Set<Variant['style']>>(initialModified)
+  const [showComparison, setShowComparison] = useState(hasSavedScores)
   const [copiedSelected, setCopiedSelected] = useState(false)
-  const [scores, setScores] = useState<EvalScore[] | null>(savedEvaluation?.scores || null)
-  const [evaluatedPrompt, setEvaluatedPrompt] = useState<string | null>(savedEvaluation?.scores?.length ? initialSelected?.content || null : null)
+  const [scores, setScores] = useState<EvalScore[] | null>(hasSavedScores ? savedEvaluation!.scores! : null)
+  const [evaluatedPrompt, setEvaluatedPrompt] = useState<string | null>(
+    hasSavedScores ? (savedEvaluation?.improved_prompt || initialSelected?.content || null) : null,
+  )
   const [disclaimer, setDisclaimer] = useState(savedEvaluation?.disclaimer || '')
   const [loading, setLoading] = useState('')
   const [error, setError] = useState('')
   const [sessionId, setSessionId] = useState<number | null>(restoredSession?.id || null)
+
+  const reportError = (err: unknown) => {
+    const msg = errMsg(err)
+    setError(msg)
+    if (msg === GEMINI_UNAVAILABLE_MESSAGE) {
+      onNotify('error', GEMINI_UNAVAILABLE_MESSAGE)
+    }
+  }
+
+  const syncVariantIdsFromDetail = (detail: SessionDetail): Partial<Record<Variant['style'], number>> => {
+    const mapped: Partial<Record<Variant['style'], number>> = {}
+    for (const v of detail.variants) {
+      if (isVariantStyle(v.style)) {
+        mapped[v.style] = v.id
+      }
+    }
+    setVariantIdsByStyle(mapped)
+    return mapped
+  }
+
+  const persistSessionProgress = async (
+    targetSessionId: number,
+    targetStyle: Variant['style'],
+    idsMap: Partial<Record<Variant['style'], number>>,
+    payload: { evaluation_json?: string },
+  ) => {
+    if (!user) return
+    const variantId = idsMap[targetStyle]
+    try {
+      const updated = await api.updateHistory(targetSessionId, {
+        ...(variantId ? { selected_variant_id: variantId } : {}),
+        ...payload,
+      })
+      syncVariantIdsFromDetail(updated)
+    } catch (saveErr) {
+      if (saveErr instanceof ApiError && saveErr.status === 401) {
+        onNeedAuth()
+      } else {
+        onNotify('warning', `Nie udało się zaktualizować zapisanej sesji: ${errMsg(saveErr)}`)
+      }
+    }
+  }
 
   const analyze = async () => {
     if (!CATEGORIES.includes(category)) {
       setError('Wybierz kategorię przed przejściem do następnego kroku.')
       return
     }
-    if (!prompt.trim()) return
+    if (!prompt.trim() || loading) return
     setLoading('analyze')
     setError('')
+    setSessionId(null)
+    setVariantIdsByStyle({})
     setVariants([])
     setSelected(null)
     setModifiedStyles(new Set())
@@ -804,7 +1135,7 @@ function Dashboard({
       setAnalysis(result)
       setAnswers(result.clarifying_questions.map(() => ''))
     } catch (err) {
-      setError(errMsg(err))
+      reportError(err)
       setAnalysis(null)
     } finally {
       setLoading('')
@@ -816,7 +1147,7 @@ function Dashboard({
       setError('Wybierz kategorię przed przejściem do następnego kroku.')
       return
     }
-    if (!analysis) return
+    if (!analysis || loading) return
     setLoading('generate')
     setError('')
     setSkippedQuestions(skip)
@@ -831,14 +1162,27 @@ function Dashboard({
         answers: payloadAnswers,
         save: Boolean(user),
       })
+      const defaultSelected = result.variants[1] || result.variants[0] || null
       setVariants(result.variants)
-      setSelected(result.variants[1] || result.variants[0] || null)
+      setSelected(defaultSelected)
       setModifiedStyles(new Set())
       setShowComparison(false)
       setCopiedSelected(false)
+      setScores(null)
       setEvaluatedPrompt(null)
       setSessionId(result.session_id)
-      if (user && !result.session_id) {
+
+      if (user && result.session_id) {
+        try {
+          const detail = await api.getHistory(result.session_id)
+          const mappedIds = syncVariantIdsFromDetail(detail)
+          if (defaultSelected) {
+            await persistSessionProgress(result.session_id, defaultSelected.style, mappedIds, {})
+          }
+        } catch {
+          // Non-blocking metadata sync
+        }
+      } else if (user && !result.session_id) {
         try {
           const saved = await api.createHistory({
             original_prompt: prompt,
@@ -850,6 +1194,7 @@ function Dashboard({
             selected_variant_index: 1,
           })
           setSessionId(saved.id)
+          syncVariantIdsFromDetail(saved)
         } catch (saveErr) {
           if (saveErr instanceof ApiError && saveErr.status === 401) {
             setError('')
@@ -860,14 +1205,14 @@ function Dashboard({
         }
       }
     } catch (err) {
-      setError(errMsg(err))
+      reportError(err)
     } finally {
       setLoading('')
     }
   }
 
   const refine = async (action: 'skroc' | 'formalny' | 'ograniczenia' | 'halucynacje') => {
-    if (!selected) return
+    if (!selected || loading) return
     setLoading('refine')
     setError('')
     try {
@@ -878,16 +1223,32 @@ function Dashboard({
       setModifiedStyles((prev) => new Set(prev).add(selected.style))
       setCopiedSelected(false)
       setScores(null)
+      setEvaluatedPrompt(null)
+      onNotify('success', 'Zastosowano szybką poprawkę.')
+
+      if (user && sessionId) {
+        const serializedProgress = JSON.stringify({
+          scores: [],
+          disclaimer: '',
+          improved_prompt: result.content,
+          refined_style: selected.style,
+        } satisfies SavedDashboardEvaluation)
+        await persistSessionProgress(sessionId, selected.style, variantIdsByStyle, {
+          evaluation_json: serializedProgress,
+        })
+      }
     } catch (err) {
-      setError(errMsg(err))
+      reportError(err)
     } finally {
       setLoading('')
     }
   }
 
   const evaluate = async () => {
-    if (!selected) return
+    if (!selected || loading) return
     const promptToEvaluate = selected.content
+    const activeStyle = selected.style
+    const activeIsModified = modifiedStyles.has(activeStyle)
     setShowComparison(true)
     setLoading('evaluate')
     setError('')
@@ -896,9 +1257,21 @@ function Dashboard({
       setScores(result.scores)
       setDisclaimer(result.disclaimer)
       setEvaluatedPrompt(promptToEvaluate)
+
+      if (user && sessionId) {
+        const serializedEval = JSON.stringify({
+          scores: result.scores,
+          disclaimer: result.disclaimer,
+          improved_prompt: promptToEvaluate,
+          ...(activeIsModified ? { refined_style: activeStyle } : {}),
+        } satisfies SavedDashboardEvaluation)
+        await persistSessionProgress(sessionId, activeStyle, variantIdsByStyle, {
+          evaluation_json: serializedEval,
+        })
+      }
     } catch (err) {
       setScores(null)
-      setError(errMsg(err))
+      reportError(err)
     } finally {
       setLoading('')
     }
@@ -925,6 +1298,22 @@ function Dashboard({
     setShowComparison(false)
     setCopiedSelected(false)
     setScores(null)
+    setEvaluatedPrompt(null)
+
+    if (user && sessionId) {
+      const variantWasModified = modifiedStyles.has(variant.style)
+      const serializedSelection = variantWasModified
+        ? JSON.stringify({
+            scores: [],
+            disclaimer: '',
+            improved_prompt: variant.content,
+            refined_style: variant.style,
+          } satisfies SavedDashboardEvaluation)
+        : ''
+      void persistSessionProgress(sessionId, variant.style, variantIdsByStyle, {
+        evaluation_json: serializedSelection,
+      })
+    }
   }
 
   const copySelectedPrompt = async () => {
@@ -932,13 +1321,16 @@ function Dashboard({
     setError('')
     try {
       if (!navigator.clipboard?.writeText) {
-        throw new Error('Kopiowanie jest niedostępne w tej przeglądarce.')
+        throw new Error('Kopiowanie do schowka jest niedostępne w tej przeglądarce.')
       }
       await navigator.clipboard.writeText(selected.content)
       setCopiedSelected(true)
+      onNotify('success', 'Skopiowano aktywny prompt do schowka.')
       window.setTimeout(() => setCopiedSelected(false), 1200)
     } catch (err) {
-      setError(errMsg(err))
+      const message = `Nie udało się skopiować promptu: ${errMsg(err)}`
+      setError(message)
+      onNotify('error', message)
     }
   }
 
@@ -954,10 +1346,13 @@ function Dashboard({
 
   return (
     <div className="page-wrap">
-      {error === GEMINI_UNAVAILABLE_MESSAGE && <GeminiErrorToast onClose={() => setError('')} />}
       <header className="topbar">
-        <div className="breadcrumbs"><button type="button" className="breadcrumb-home" onClick={onHome}>PromptLab</button><ChevronRight size={14} /><strong>Dashboard</strong></div>
-        {!user && <button className="text-button" onClick={onNeedAuth}>Zaloguj, aby zapisać historię <ArrowRight size={14} /></button>}
+        <div className="breadcrumbs">
+          <Logo onHome={onHome} compact />
+          <ChevronRight size={14} />
+          <strong>Dashboard</strong>
+        </div>
+        {!user && <button type="button" className="text-button" onClick={onNeedAuth}>Zaloguj, aby zapisać historię <ArrowRight size={14} /></button>}
       </header>
       <main className="dashboard">
         <div className="page-intro">
@@ -999,12 +1394,12 @@ function Dashboard({
             </label>
           </div>
           <div className="privacy"><Info size={14} /> Nie dodawaj haseł ani wrażliwych danych osobowych.</div>
-          <button className="primary-button" onClick={analyze} disabled={loading === 'analyze' || !prompt.trim()}>
+          <button type="button" className="primary-button" onClick={analyze} disabled={Boolean(loading) || !prompt.trim()}>
             <Wand2 size={16} /> {loading === 'analyze' ? 'Analizuję…' : 'Analizuj prompt'} <ArrowRight size={15} />
           </button>
         </section>
 
-        {error && error !== GEMINI_UNAVAILABLE_MESSAGE && <div className="error-banner">{error}</div>}
+        {error && error !== GEMINI_UNAVAILABLE_MESSAGE && <div className="error-banner" role="alert">{error}</div>}
 
         {analysis && (
           <>
@@ -1021,7 +1416,9 @@ function Dashboard({
             <section className="questions">
               <div className="section-head compact">
                 <div><span className="eyebrow">02 / DOPRECYZOWANIE</span><h2>Odpowiedz na kilka pytań</h2></div>
-                <button className="skip-button" onClick={() => generate(true)} disabled={!!loading}>Pomiń krok <X size={14} /></button>
+                <button type="button" className="skip-button" onClick={() => generate(true)} disabled={Boolean(loading)}>
+                  Pomiń krok <X size={14} />
+                </button>
               </div>
               <div className="question-grid">
                 {analysis.clarifying_questions.map((q, i) => (
@@ -1039,7 +1436,7 @@ function Dashboard({
                 ))}
               </div>
               <div className="question-actions">
-                <button className="primary-button" onClick={() => generate(false)} disabled={!!loading}>
+                <button type="button" className="primary-button" onClick={() => generate(false)} disabled={Boolean(loading)}>
                   {loading === 'generate' ? 'Generuję warianty…' : 'Generuj 3 warianty'}
                 </button>
                 {skippedQuestions && <p className="loading-inline">Pytania pominięte — warianty oparte tylko na oryginalnym prompcie.</p>}
@@ -1056,7 +1453,13 @@ function Dashboard({
             </div>
             <div className="variant-grid">
               {variants.map((v) => (
-                <VariantCard key={v.style} variant={v} selected={selected?.style === v.style} onSelect={() => selectVariant(v)} />
+                <VariantCard
+                  key={v.style}
+                  variant={v}
+                  selected={selected?.style === v.style}
+                  onSelect={() => selectVariant(v)}
+                  onNotify={onNotify}
+                />
               ))}
             </div>
           </section>
@@ -1073,14 +1476,15 @@ function Dashboard({
                 </span>
               </div>
               <div className="active-prompt-actions">
-                <button className="secondary-button" onClick={copySelectedPrompt}>
+                <button type="button" className="secondary-button" onClick={copySelectedPrompt}>
                   {copiedSelected ? <Check size={14} /> : <Copy size={14} />}
                   {copiedSelected ? 'Skopiowano prompt' : 'Kopiuj prompt'}
                 </button>
-                <button className="secondary-button" onClick={() => onTestPrompt(variants, selected)}>
+                <button type="button" className="secondary-button" onClick={() => onTestPrompt(variants, selected)}>
                   <TestTube2 size={14} /> Przetestuj w Testach promptów
                 </button>
                 <button
+                  type="button"
                   className="refine-button"
                   aria-expanded={showComparison}
                   onClick={handleEvaluationAction}
@@ -1121,7 +1525,7 @@ function Dashboard({
               </div>
             )}
 
-            {showComparison && scores && (
+            {showComparison && scores && scores.length > 0 && (
               <div className="info-banner" style={{ marginTop: 14 }}>
                 <div>
                   {disclaimer || 'Oceny są szacunkami modelu AI, nie obiektywnymi pomiarami.'}
@@ -1134,6 +1538,15 @@ function Dashboard({
               </div>
             )}
 
+            {showComparison && scores && scores.length === 0 && (
+              <div className="warning-banner" role="status" style={{ marginTop: 14 }}>
+                <AlertTriangle size={16} style={{ flex: 'none', marginTop: 1 }} />
+                <span>
+                  Model nie zwrócił szczegółowych ocen dla poszczególnych kryteriów. Spróbuj uruchomić ocenę ponownie lub doprecyzuj treść promptu.
+                </span>
+              </div>
+            )}
+
             <section className="quick-refinements">
               <div className="quick-refinements-head">
                 <div>
@@ -1143,19 +1556,19 @@ function Dashboard({
                 {loading === 'refine' && <span className="loading-inline" role="status">Aktualizuję aktywny prompt…</span>}
               </div>
               <div className="quick-refinement-grid">
-                <button className="quick-refinement-card" disabled={!!loading} onClick={() => refine('skroc')}>
+                <button type="button" className="quick-refinement-card" disabled={Boolean(loading)} onClick={() => refine('skroc')}>
                   <Wand2 size={17} />
                   <span><strong>Skróć</strong><small>Usuwa zbędne słowa i zostawia samą esencję polecenia</small></span>
                 </button>
-                <button className="quick-refinement-card" disabled={!!loading} onClick={() => refine('formalny')}>
+                <button type="button" className="quick-refinement-card" disabled={Boolean(loading)} onClick={() => refine('formalny')}>
                   <CheckCircle2 size={17} />
                   <span><strong>Zmień ton na formalny</strong><small>Nadaje profesjonalny, biznesowy styl wypowiedzi</small></span>
                 </button>
-                <button className="quick-refinement-card" disabled={!!loading} onClick={() => refine('ograniczenia')}>
+                <button type="button" className="quick-refinement-card" disabled={Boolean(loading)} onClick={() => refine('ograniczenia')}>
                   <Lightbulb size={17} />
                   <span><strong>Dodaj ograniczenia</strong><small>Doprecyzowuje format, długość i zasady odpowiedzi</small></span>
                 </button>
-                <button className="quick-refinement-card" disabled={!!loading} onClick={() => refine('halucynacje')}>
+                <button type="button" className="quick-refinement-card" disabled={Boolean(loading)} onClick={() => refine('halucynacje')}>
                   <ShieldCheck size={17} />
                   <span><strong>Ogranicz ryzyko halucynacji</strong><small>Wymusza trzymanie się faktów i zgłaszanie braku danych</small></span>
                 </button>
@@ -1168,7 +1581,13 @@ function Dashboard({
   )
 }
 
-function ExamplesPage({ onUse }: { onUse: (prompt: string, category: string) => void }) {
+function ExamplesPage({
+  onUse,
+  onHome,
+}: {
+  onUse: (prompt: string, category: string) => void
+  onHome: () => void
+}) {
   const [items, setItems] = useState<Example[]>([])
   const [q, setQ] = useState('')
   const [category, setCategory] = useState('Wszystkie')
@@ -1186,7 +1605,11 @@ function ExamplesPage({ onUse }: { onUse: (prompt: string, category: string) => 
   return (
     <div className="page-wrap">
       <header className="topbar">
-        <div className="breadcrumbs"><span>PromptLab</span><ChevronRight size={14} /><strong>Przykłady</strong></div>
+        <div className="breadcrumbs">
+          <Logo onHome={onHome} compact />
+          <ChevronRight size={14} />
+          <strong>Przykłady</strong>
+        </div>
       </header>
       <main className="subpage">
         <div className="page-intro">
@@ -1198,13 +1621,25 @@ function ExamplesPage({ onUse }: { onUse: (prompt: string, category: string) => 
         </div>
         <div className="library">
           <div className="library-tools">
-            <div className="search-box"><Search size={16} /><input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Szukaj przykładów…" /></div>
-            <select value={category} onChange={(e) => setCategory(e.target.value)}>
+            <div className="search-box">
+              <Search size={16} aria-hidden="true" />
+              <input
+                value={q}
+                onChange={(e) => setQ(e.target.value)}
+                placeholder="Szukaj przykładów…"
+                aria-label="Szukaj przykładów"
+              />
+            </div>
+            <select
+              value={category}
+              onChange={(e) => setCategory(e.target.value)}
+              aria-label="Filtruj przykłady według kategorii"
+            >
               <option>Wszystkie</option>
               {[...new Set(items.map((i) => i.category).concat(CATEGORIES))].map((c) => <option key={c}>{c}</option>)}
             </select>
           </div>
-          {error && <div className="error-banner">{error}</div>}
+          {error && <div className="error-banner" role="alert">{error}</div>}
           {loading && <p className="loading-inline">Ładowanie…</p>}
           {!loading && items.length === 0 && <div className="empty-state">Brak przykładów dla wybranych filtrów.</div>}
           {items.map((e, i) => (
@@ -1214,7 +1649,11 @@ function ExamplesPage({ onUse }: { onUse: (prompt: string, category: string) => 
                 <div><strong>{e.title}</strong><span className="category">{e.category}</span></div>
                 <p>{e.description} — „{e.weak_prompt}”</p>
               </div>
-              <button className="secondary-button" onClick={() => onUse(e.weak_prompt, e.category)}>Wypróbuj <ArrowRight size={14} /></button>
+              <div className="library-row-actions">
+                <button type="button" className="secondary-button" onClick={() => onUse(e.weak_prompt, e.category)}>
+                  Wypróbuj <ArrowRight size={14} />
+                </button>
+              </div>
             </div>
           ))}
         </div>
@@ -1223,11 +1662,25 @@ function ExamplesPage({ onUse }: { onUse: (prompt: string, category: string) => 
   )
 }
 
-function HistoryPage({ user, onOpen, onNeedAuth }: { user: User | null; onOpen: (session: SessionDetail) => void; onNeedAuth: () => void }) {
+function HistoryPage({
+  user,
+  onOpen,
+  onNeedAuth,
+  onHome,
+  onNotify,
+}: {
+  user: User | null
+  onOpen: (session: SessionDetail) => void
+  onNeedAuth: () => void
+  onHome: () => void
+  onNotify: (type: ToastType, message: string) => void
+}) {
   const [items, setItems] = useState<SessionSummary[]>([])
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
   const [openingId, setOpeningId] = useState<number | null>(null)
+  const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null)
+  const [deletingId, setDeletingId] = useState<number | null>(null)
 
   const load = () => {
     if (!user) return
@@ -1264,14 +1717,42 @@ function HistoryPage({ user, onOpen, onNeedAuth }: { user: User | null; onOpen: 
     }
   }
 
+  const handleDeleteSession = async (id: number) => {
+    if (deletingId !== null) return
+    setDeletingId(id)
+    setError('')
+    try {
+      await api.deleteHistory(id)
+      setConfirmDeleteId(null)
+      onNotify('success', 'Sesja została usunięta z historii.')
+      load()
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 401) {
+        onNeedAuth()
+        return
+      }
+      const msg = `Nie udało się usunąć sesji: ${errMsg(e)}`
+      setError(msg)
+      onNotify('error', msg)
+    } finally {
+      setDeletingId(null)
+    }
+  }
+
   if (!user) {
     return (
       <div className="page-wrap">
-        <header className="topbar"><div className="breadcrumbs"><span>PromptLab</span><ChevronRight size={14} /><strong>Historia</strong></div></header>
+        <header className="topbar">
+          <div className="breadcrumbs">
+            <Logo onHome={onHome} compact />
+            <ChevronRight size={14} />
+            <strong>Historia</strong>
+          </div>
+        </header>
         <main className="subpage">
           <div className="empty-state">
             Historia jest dostępna po zalogowaniu.
-            <div style={{ marginTop: 14 }}><button className="primary-button" onClick={onNeedAuth}>Zaloguj się</button></div>
+            <div style={{ marginTop: 14 }}><button type="button" className="primary-button" onClick={onNeedAuth}>Zaloguj się</button></div>
           </div>
         </main>
       </div>
@@ -1280,26 +1761,74 @@ function HistoryPage({ user, onOpen, onNeedAuth }: { user: User | null; onOpen: 
 
   return (
     <div className="page-wrap">
-      <header className="topbar"><div className="breadcrumbs"><span>PromptLab</span><ChevronRight size={14} /><strong>Historia</strong></div></header>
+      <header className="topbar">
+        <div className="breadcrumbs">
+          <Logo onHome={onHome} compact />
+          <ChevronRight size={14} />
+          <strong>Historia</strong>
+        </div>
+      </header>
       <main className="subpage">
         <div className="page-intro"><div><span className="eyebrow">WORKSPACE</span><h1>Historia promptów</h1><p>Wróć do swoich poprzednich sesji.</p></div></div>
         {error && <div className="error-banner" role="alert">{error}</div>}
         {loading && <p className="loading-inline">Ładowanie…</p>}
         {!loading && items.length === 0 && <div className="empty-state">Brak zapisanych sesji.</div>}
         <div className="library">
-          {items.map((item, i) => (
-            <div className="library-row" key={item.id}>
-              <div className="row-number">{String(i + 1).padStart(2, '0')}</div>
-              <div className="row-content">
-                <div><strong>{item.title}</strong>{item.category && <span className="category">{item.category}</span>}</div>
-                <p>{new Date(item.created_at).toLocaleString('pl-PL')} — {item.original_prompt}</p>
+          {items.map((item, i) => {
+            const isConfirming = confirmDeleteId === item.id
+            const isDeleting = deletingId === item.id
+            return (
+              <div className="library-row" key={item.id}>
+                <div className="row-number">{String(i + 1).padStart(2, '0')}</div>
+                <div className="row-content">
+                  <div><strong>{item.title}</strong>{item.category && <span className="category">{item.category}</span>}</div>
+                  <p>{new Date(item.created_at).toLocaleString('pl-PL')} — {item.original_prompt}</p>
+                </div>
+                <div className="library-row-actions">
+                  {isConfirming ? (
+                    <>
+                      <button
+                        type="button"
+                        className="danger-ghost-button"
+                        disabled={isDeleting}
+                        onClick={() => void handleDeleteSession(item.id)}
+                      >
+                        <Trash2 size={13} /> {isDeleting ? 'Usuwanie…' : 'Potwierdź usunięcie'}
+                      </button>
+                      <button
+                        type="button"
+                        className="secondary-button"
+                        disabled={isDeleting}
+                        onClick={() => setConfirmDeleteId(null)}
+                      >
+                        Anuluj
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        className="secondary-button"
+                        onClick={() => void openSession(item.id)}
+                        disabled={openingId !== null || deletingId !== null}
+                      >
+                        {openingId === item.id ? 'Otwieranie…' : 'Otwórz'}
+                      </button>
+                      <button
+                        type="button"
+                        className="icon-button"
+                        aria-label={`Usuń sesję ${item.title}`}
+                        disabled={deletingId !== null}
+                        onClick={() => setConfirmDeleteId(item.id)}
+                      >
+                        <Trash2 size={16} />
+                      </button>
+                    </>
+                  )}
+                </div>
               </div>
-              <button className="secondary-button" onClick={() => void openSession(item.id)} disabled={openingId !== null}>
-                {openingId === item.id ? 'Otwieranie…' : 'Otwórz'}
-              </button>
-              <button className="icon-button" aria-label="Usuń" onClick={async () => { await api.deleteHistory(item.id); load() }}><Trash2 size={16} /></button>
-            </div>
-          ))}
+            )
+          })}
         </div>
       </main>
     </div>
@@ -1314,7 +1843,19 @@ function getVariantSubtitle(label: string, hasDashboardSeed: boolean): string {
   return `Wersja ${label}`
 }
 
-function ExperimentsPage({ user, onNeedAuth, seed }: { user: User | null; onNeedAuth: () => void; seed?: ExperimentSeed }) {
+function ExperimentsPage({
+  user,
+  onNeedAuth,
+  onHome,
+  onNotify,
+  seed,
+}: {
+  user: User | null
+  onNeedAuth: () => void
+  onHome: () => void
+  onNotify: (type: ToastType, message: string) => void
+  seed?: ExperimentSeed
+}) {
   const [items, setItems] = useState<Experiment[]>([])
   const [title, setTitle] = useState(seed?.title || 'Porównanie V1/V2/V3')
   const [v1, setV1] = useState(seed?.v1 || '')
@@ -1325,8 +1866,12 @@ function ExperimentsPage({ user, onNeedAuth, seed }: { user: User | null; onNeed
   const [rows, setRows] = useState<ExperimentScoreRow[] | null>(null)
   const [summary, setSummary] = useState<EvaluationSummary | null>(null)
   const [disclaimer, setDisclaimer] = useState('')
+  const [expandedFeedbackRows, setExpandedFeedbackRows] = useState<Set<string>>(new Set())
+  const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null)
+  const [deletingId, setDeletingId] = useState<number | null>(null)
   const [error, setError] = useState('')
   const [loading, setLoading] = useState('')
+  const formSectionRef = useRef<HTMLElement | null>(null)
 
   const load = () => {
     if (!user) return
@@ -1346,13 +1891,25 @@ function ExperimentsPage({ user, onNeedAuth, seed }: { user: User | null; onNeed
   if (!user) {
     return (
       <div className="page-wrap">
-        <header className="topbar"><div className="breadcrumbs"><span>PromptLab</span><ChevronRight size={14} /><strong>Testy promptów</strong></div></header>
-        <main className="subpage"><div className="empty-state">Eksperymenty wymagają konta.<div style={{ marginTop: 14 }}><button className="primary-button" onClick={onNeedAuth}>Zaloguj się</button></div></div></main>
+        <header className="topbar">
+          <div className="breadcrumbs">
+            <Logo onHome={onHome} compact />
+            <ChevronRight size={14} />
+            <strong>Testy promptów</strong>
+          </div>
+        </header>
+        <main className="subpage"><div className="empty-state">Eksperymenty wymagają konta.<div style={{ marginTop: 14 }}><button type="button" className="primary-button" onClick={onNeedAuth}>Zaloguj się</button></div></div></main>
       </div>
     )
   }
 
   const hasUnsavedChanges = Boolean(
+    active &&
+    savedSnapshot &&
+    (savedSnapshot.title !== title || savedSnapshot.v1 !== v1 || savedSnapshot.v2 !== v2 || savedSnapshot.v3 !== v3),
+  )
+
+  const hasUnsavedVersionChanges = Boolean(
     active &&
     savedSnapshot &&
     (savedSnapshot.v1 !== v1 || savedSnapshot.v2 !== v2 || savedSnapshot.v3 !== v3),
@@ -1363,54 +1920,140 @@ function ExperimentsPage({ user, onNeedAuth, seed }: { user: User | null; onNeed
     if (rows !== null || summary !== null) {
       setRows(null)
       setSummary(null)
+      setExpandedFeedbackRows(new Set())
     }
   }
 
-  const create = async () => {
-    setLoading('create')
+  const toggleFeedbackRow = (criterion: string) => {
+    setExpandedFeedbackRows((prev) => {
+      const next = new Set(prev)
+      if (next.has(criterion)) {
+        next.delete(criterion)
+      } else {
+        next.add(criterion)
+      }
+      return next
+    })
+  }
+
+  const validateExperimentFields = () => {
+    const cleanedTitle = title.trim()
+    if (!cleanedTitle) {
+      setError('Podaj tytuł eksperymentu przed zapisem.')
+      return null
+    }
+    const versions = [
+      { label: 'V1' as const, content: v1 },
+      { label: 'V2' as const, content: v2 },
+      { label: 'V3' as const, content: v3 },
+    ].filter((v) => v.content.trim())
+    if (versions.length === 0) {
+      setError('Wpisz treść co najmniej jednego wariantu (V1, V2 lub V3) przed zapisem.')
+      return null
+    }
+    return { cleanedTitle, versions }
+  }
+
+  const saveExperiment = async (saveAsNew = false) => {
+    const validated = validateExperimentFields()
+    if (!validated) return
+
+    const isUpdatingExisting = Boolean(active && !saveAsNew)
+    setLoading(isUpdatingExisting ? 'update' : 'create')
     setError('')
     try {
-      const versions = [
-        { label: 'V1' as const, content: v1 },
-        { label: 'V2' as const, content: v2 },
-        { label: 'V3' as const, content: v3 },
-      ].filter((v) => v.content.trim())
-      const exp = await api.createExperiment({
-        title,
-        criteria: ['Jasność celu', 'Kontekst', 'Precyzja instrukcji', 'Format odpowiedzi', 'Kompletność'],
-        versions,
-      })
+      const defaultCriteria = ['Jasność celu', 'Kontekst', 'Precyzja instrukcji', 'Format odpowiedzi', 'Kompletność']
+      const exp = isUpdatingExisting && active
+        ? await api.updateExperiment(active.id, {
+            title: validated.cleanedTitle,
+            criteria: active.criteria.length > 0 ? active.criteria : defaultCriteria,
+            versions: validated.versions,
+          })
+        : await api.createExperiment({
+            title: validated.cleanedTitle,
+            criteria: defaultCriteria,
+            versions: validated.versions,
+          })
+
       setActive(exp)
-      setSavedSnapshot({ title, v1, v2, v3 })
+      setTitle(exp.title)
+      setSavedSnapshot({ title: exp.title, v1, v2, v3 })
       setRows(null)
       setSummary(null)
       setDisclaimer('')
+      setExpandedFeedbackRows(new Set())
+      onNotify(
+        'success',
+        isUpdatingExisting
+          ? 'Zapisano zmiany w eksperymencie.'
+          : 'Utworzono nowy eksperyment.',
+      )
       load()
     } catch (e) {
-      setError(errMsg(e))
+      const msg = errMsg(e)
+      setError(msg)
+      if (msg === GEMINI_UNAVAILABLE_MESSAGE) {
+        onNotify('error', GEMINI_UNAVAILABLE_MESSAGE)
+      }
     } finally {
       setLoading('')
     }
   }
 
   const runEval = async () => {
-    if (!active || hasUnsavedChanges) return
+    if (!active || hasUnsavedChanges || loading) return
     setLoading('eval')
     setError('')
     setRows(null)
     setSummary(null)
+    setExpandedFeedbackRows(new Set())
     try {
       const result = await api.evaluateExperiment(active.id)
       setRows(result.rows)
       setSummary(result.summary)
       setDisclaimer(result.disclaimer)
+      onNotify('success', 'Zakończono ocenę wariantów.')
       load()
     } catch (e) {
       setRows(null)
       setSummary(null)
-      setError(errMsg(e))
+      const msg = errMsg(e)
+      setError(msg)
+      if (msg === GEMINI_UNAVAILABLE_MESSAGE) {
+        onNotify('error', GEMINI_UNAVAILABLE_MESSAGE)
+      }
     } finally {
       setLoading('')
+    }
+  }
+
+  const handleDeleteExperiment = async (id: number) => {
+    if (deletingId !== null) return
+    setDeletingId(id)
+    setError('')
+    try {
+      await api.deleteExperiment(id)
+      setConfirmDeleteId(null)
+      if (active?.id === id) {
+        setActive(null)
+        setSavedSnapshot(null)
+        setRows(null)
+        setSummary(null)
+        setDisclaimer('')
+        setExpandedFeedbackRows(new Set())
+      }
+      onNotify('success', 'Eksperyment został usunięty.')
+      load()
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 401) {
+        onNeedAuth()
+        return
+      }
+      const msg = `Nie udało się usunąć eksperymentu: ${errMsg(e)}`
+      setError(msg)
+      onNotify('error', msg)
+    } finally {
+      setDeletingId(null)
     }
   }
 
@@ -1484,7 +2127,13 @@ function ExperimentsPage({ user, onNeedAuth, seed }: { user: User | null; onNeed
 
   return (
     <div className="page-wrap">
-      <header className="topbar"><div className="breadcrumbs"><span>PromptLab</span><ChevronRight size={14} /><strong>Testy promptów</strong></div></header>
+      <header className="topbar">
+        <div className="breadcrumbs">
+          <Logo onHome={onHome} compact />
+          <ChevronRight size={14} />
+          <strong>Testy promptów</strong>
+        </div>
+      </header>
       <main className="subpage">
         <div className="page-intro"><div><span className="eyebrow">WORKSPACE</span><h1>Testy promptów</h1><p>Porównuj warianty według tych samych kryteriów. Wyniki to szacunki modelu.</p></div></div>
         {error && (
@@ -1503,17 +2152,46 @@ function ExperimentsPage({ user, onNeedAuth, seed }: { user: User | null; onNeed
           </div>
         )}
         {seed && <div className="info-banner" role="status">Wszystkie trzy warianty wczytano do pól V1–V3. Aktywny prompt znajduje się w polu {seed.activeSlot}.</div>}
-        <section className="editor-card experiment-form-card" aria-label="Formularz testów promptów">
+        <section ref={formSectionRef} className="editor-card experiment-form-card" aria-label="Formularz testów promptów">
           <div className="section-head compact">
             <div>
               <span className="eyebrow">01 / WERSJE DO PORÓWNANIA</span>
-              <h2>Przygotuj warianty promptu</h2>
+              <h2>{active ? `Edycja eksperymentu: ${active.title}` : 'Przygotuj warianty promptu'}</h2>
             </div>
+            {active && (
+              <button
+                type="button"
+                className="secondary-button"
+                disabled={Boolean(loading)}
+                onClick={() => {
+                  setActive(null)
+                  setSavedSnapshot(null)
+                  setTitle('Porównanie V1/V2/V3')
+                  setV1('')
+                  setV2('')
+                  setV3('')
+                  setRows(null)
+                  setSummary(null)
+                  setDisclaimer('')
+                  setExpandedFeedbackRows(new Set())
+                  setError('')
+                }}
+              >
+                <Plus size={14} /> Nowy eksperyment
+              </button>
+            )}
           </div>
           <div className="experiment-form">
             <label className="experiment-field">
               <span className="experiment-field-title">Tytuł eksperymentu</span>
-              <input className="form-control" value={title} onChange={(e) => setTitle(e.target.value)} />
+              <input
+                className="form-control"
+                value={title}
+                onChange={(e) => {
+                  setTitle(e.target.value)
+                  if (error) setError('')
+                }}
+              />
               <span className="experiment-field-help">Nazwa porównania V1 / V2 / V3</span>
             </label>
             <div className="experiment-version-grid">
@@ -1526,7 +2204,10 @@ function ExperimentsPage({ user, onNeedAuth, seed }: { user: User | null; onNeed
                   <textarea
                     className="form-control experiment-textarea"
                     value={val}
-                    onChange={(e) => handleVersionChange(setVal, e.target.value)}
+                    onChange={(e) => {
+                      handleVersionChange(setVal, e.target.value)
+                      if (error) setError('')
+                    }}
                     aria-label={`${label} — treść promptu`}
                   />
                 </label>
@@ -1536,22 +2217,53 @@ function ExperimentsPage({ user, onNeedAuth, seed }: { user: User | null; onNeed
           {hasUnsavedChanges && (
             <div className="warning-banner" role="status" style={{ margin: 0 }}>
               <Info size={16} style={{ flex: 'none', marginTop: 1 }} />
-              <span>Treść wariantów została zmieniona — poprzednie podsumowanie wyczyszczono. Kliknij „Zapisz”, a następnie uruchom nową ocenę.</span>
+              <span>
+                {hasUnsavedVersionChanges
+                  ? 'Treść wariantów została zmieniona — poprzednie podsumowanie wyczyszczono. Zapisz zmiany, a następnie uruchom nową ocenę.'
+                  : 'Tytuł eksperymentu został zmieniony. Zapisz zmiany przed uruchomieniem oceny.'}
+              </span>
             </div>
           )}
           <div className="experiment-actions">
             <div>
               <strong>Akcje</strong>
-              <span>Zapisz i uruchom ocenę przez Gemini</span>
+              <span>{active ? 'Zaktualizuj bieżący eksperyment lub zapisz jako kopię' : 'Zapisz i uruchom ocenę przez Gemini'}</span>
             </div>
             <div className="experiment-action-buttons">
-              <button className="secondary-button" onClick={create} disabled={!!loading}>
-                {loading === 'create' ? 'Zapisywanie…' : 'Zapisz'}
-              </button>
+              {active ? (
+                <>
+                  <button
+                    type="button"
+                    className="secondary-button"
+                    onClick={() => void saveExperiment(false)}
+                    disabled={Boolean(loading)}
+                  >
+                    {loading === 'update' ? 'Zapisywanie zmian…' : 'Zapisz zmiany'}
+                  </button>
+                  <button
+                    type="button"
+                    className="secondary-button"
+                    onClick={() => void saveExperiment(true)}
+                    disabled={Boolean(loading)}
+                  >
+                    {loading === 'create' ? 'Tworzenie kopii…' : 'Zapisz jako nowy'}
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  className="secondary-button"
+                  onClick={() => void saveExperiment(false)}
+                  disabled={Boolean(loading)}
+                >
+                  {loading === 'create' ? 'Zapisywanie…' : 'Zapisz'}
+                </button>
+              )}
               <button
+                type="button"
                 className="primary-button"
                 onClick={runEval}
-                disabled={!active || hasUnsavedChanges || !!loading}
+                disabled={!active || hasUnsavedChanges || Boolean(loading)}
               >
                 {loading === 'eval' ? 'Oceniam…' : rows ? 'Oceń ponownie' : 'Uruchom ocenę'}
               </button>
@@ -1678,23 +2390,54 @@ function ExperimentsPage({ user, onNeedAuth, seed }: { user: User | null; onNeed
                     .map((k) => r.scores[k])
                     .filter(isValidScore)
                   const best = validVals.length > 0 ? Math.max(...validVals) : null
+                  const feedbackEntries = CANONICAL_VERSION_LABELS
+                    .map((k) => [k, r.feedback?.[k]?.trim() || ''] as const)
+                    .filter(([, text]) => Boolean(text))
+                  const isFeedbackOpen = expandedFeedbackRows.has(r.criterion)
+
                   return (
-                    <div className="test-row" key={r.criterion}>
-                      <span>{r.criterion}</span>
-                      {CANONICAL_VERSION_LABELS.map((k) => {
-                        const score = r.scores[k]
-                        const hasScore = isValidScore(score)
-                        const isRowBest = hasScore && best !== null && score === best
-                        return (
-                          <span
-                            key={k}
-                            className={isRowBest ? 'best' : !hasScore ? 'missing-score' : ''}
-                            title={r.feedback?.[k] || (!hasScore ? 'Brak oceny dla tego kryterium' : undefined)}
-                          >
-                            {hasScore ? score : '—'}
-                          </span>
-                        )
-                      })}
+                    <div key={r.criterion}>
+                      <div className="test-row">
+                        <div className="test-criterion-cell">
+                          <span>{r.criterion}</span>
+                          {feedbackEntries.length > 0 && (
+                            <button
+                              type="button"
+                              className="test-feedback-toggle"
+                              aria-expanded={isFeedbackOpen}
+                              onClick={() => toggleFeedbackRow(r.criterion)}
+                            >
+                              {isFeedbackOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                              {isFeedbackOpen ? 'Ukryj uzasadnienie' : 'Uzasadnienie oceny'}
+                            </button>
+                          )}
+                        </div>
+                        {CANONICAL_VERSION_LABELS.map((k) => {
+                          const score = r.scores[k]
+                          const hasScore = isValidScore(score)
+                          const isRowBest = hasScore && best !== null && score === best
+                          return (
+                            <span
+                              key={k}
+                              className={isRowBest ? 'best' : !hasScore ? 'missing-score' : ''}
+                            >
+                              {hasScore ? score : '—'}
+                            </span>
+                          )
+                        })}
+                      </div>
+                      {isFeedbackOpen && feedbackEntries.length > 0 && (
+                        <div className="test-feedback-panel">
+                          <ul className="test-feedback-list">
+                            {feedbackEntries.map(([variantLabel, text]) => (
+                              <li key={variantLabel} className="test-feedback-item">
+                                <span className="test-feedback-badge">{variantLabel}</span>
+                                <span>{text}</span>
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
                     </div>
                   )
                 })}
@@ -1704,35 +2447,81 @@ function ExperimentsPage({ user, onNeedAuth, seed }: { user: User | null; onNeed
         </section>
 
         <div className="library" style={{ marginTop: 18 }}>
-          {items.map((item) => (
-            <div className="library-row" key={item.id}>
-              <div className="row-content">
-                <div><strong>{item.title}</strong></div>
-                <p>{new Date(item.created_at).toLocaleString('pl-PL')} · {item.versions.length} wersje</p>
+          {items.map((item) => {
+            const isConfirming = confirmDeleteId === item.id
+            const isDeleting = deletingId === item.id
+            return (
+              <div className="library-row" key={item.id}>
+                <div className="row-content">
+                  <div><strong>{item.title}</strong></div>
+                  <p>{new Date(item.created_at).toLocaleString('pl-PL')} · {item.versions.length} wersje</p>
+                </div>
+                <div className="library-row-actions">
+                  {isConfirming ? (
+                    <>
+                      <button
+                        type="button"
+                        className="danger-ghost-button"
+                        disabled={isDeleting}
+                        onClick={() => void handleDeleteExperiment(item.id)}
+                      >
+                        <Trash2 size={13} /> {isDeleting ? 'Usuwanie…' : 'Potwierdź usunięcie'}
+                      </button>
+                      <button
+                        type="button"
+                        className="secondary-button"
+                        disabled={isDeleting}
+                        onClick={() => setConfirmDeleteId(null)}
+                      >
+                        Anuluj
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        className="secondary-button"
+                        disabled={deletingId !== null}
+                        onClick={() => {
+                          const nextV1 = item.versions.find((v) => v.label === 'V1')?.content || ''
+                          const nextV2 = item.versions.find((v) => v.label === 'V2')?.content || ''
+                          const nextV3 = item.versions.find((v) => v.label === 'V3')?.content || ''
+                          const resolvedEval = resolveStoredExperimentEvaluation(
+                            item.evaluation_json,
+                            item.criteria,
+                            item.versions.map((v) => v.label),
+                          )
+                          setActive(item)
+                          setTitle(item.title)
+                          setV1(nextV1)
+                          setV2(nextV2)
+                          setV3(nextV3)
+                          setSavedSnapshot({ title: item.title, v1: nextV1, v2: nextV2, v3: nextV3 })
+                          setError('')
+                          setRows(resolvedEval ? resolvedEval.rows : null)
+                          setSummary(resolvedEval ? resolvedEval.summary : null)
+                          setDisclaimer(resolvedEval ? resolvedEval.disclaimer : '')
+                          setExpandedFeedbackRows(new Set())
+                          formSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+                        }}
+                      >
+                        Otwórz
+                      </button>
+                      <button
+                        type="button"
+                        className="icon-button"
+                        disabled={deletingId !== null}
+                        onClick={() => setConfirmDeleteId(item.id)}
+                        aria-label={`Usuń eksperyment ${item.title}`}
+                      >
+                        <Trash2 size={16} />
+                      </button>
+                    </>
+                  )}
+                </div>
               </div>
-              <button className="secondary-button" onClick={() => {
-                const nextV1 = item.versions.find((v) => v.label === 'V1')?.content || ''
-                const nextV2 = item.versions.find((v) => v.label === 'V2')?.content || ''
-                const nextV3 = item.versions.find((v) => v.label === 'V3')?.content || ''
-                const resolvedEval = resolveStoredExperimentEvaluation(
-                  item.evaluation_json,
-                  item.criteria,
-                  item.versions.map((v) => v.label),
-                )
-                setActive(item)
-                setTitle(item.title)
-                setV1(nextV1)
-                setV2(nextV2)
-                setV3(nextV3)
-                setSavedSnapshot({ title: item.title, v1: nextV1, v2: nextV2, v3: nextV3 })
-                setError('')
-                setRows(resolvedEval ? resolvedEval.rows : null)
-                setSummary(resolvedEval ? resolvedEval.summary : null)
-                setDisclaimer(resolvedEval ? resolvedEval.disclaimer : '')
-              }}>Otwórz</button>
-              <button className="icon-button" onClick={async () => { await api.deleteExperiment(item.id); load() }} aria-label="Usuń"><Trash2 size={16} /></button>
-            </div>
-          ))}
+            )
+          })}
         </div>
       </main>
     </div>
@@ -1743,16 +2532,20 @@ function SettingsPage({
   user,
   onLogout,
   onLogin,
+  onHome,
   onUserUpdated,
   onRefreshUser,
   onAccountDeleted,
+  onNotify,
 }: {
   user: User | null
   onLogout: () => void
   onLogin: () => void
+  onHome: () => void
   onUserUpdated: (updated: User) => void
   onRefreshUser: () => Promise<User | null>
   onAccountDeleted: (message: string) => void
+  onNotify: (type: ToastType, message: string) => void
 }) {
   const [passwordOpen, setPasswordOpen] = useState(false)
   const [currentPassword, setCurrentPassword] = useState('')
@@ -1832,6 +2625,7 @@ function SettingsPage({
       setShowConfirm(false)
       setPwdStatus('success')
       setPwdMessage(res.message)
+      onNotify('success', res.message)
     } catch (err) {
       const classified = classifyApiError(err)
       setPwdStatus(classified.status)
@@ -1847,6 +2641,7 @@ function SettingsPage({
       const res = await api.resendVerification()
       setVerifyStatus('success')
       setVerifyMessage(res.message)
+      onNotify('success', res.message)
       if (res.cooldown_seconds > 0) {
         setCooldownLeft(res.cooldown_seconds)
       }
@@ -1878,6 +2673,7 @@ function SettingsPage({
     setDeleteMessage('')
     try {
       const result = await api.deleteAccount({ current_password: deleteCurrentPassword })
+      onNotify('success', result.message)
       onAccountDeleted(result.message)
     } catch (err) {
       const classified = classifyApiError(err)
@@ -1889,7 +2685,11 @@ function SettingsPage({
   return (
     <div className="page-wrap">
       <header className="topbar">
-        <div className="breadcrumbs"><span>PromptLab</span><ChevronRight size={14} /><strong>Ustawienia</strong></div>
+        <div className="breadcrumbs">
+          <Logo onHome={onHome} compact />
+          <ChevronRight size={14} />
+          <strong>Ustawienia</strong>
+        </div>
       </header>
       <main className="subpage">
         <div className="page-intro">
@@ -1911,12 +2711,15 @@ function SettingsPage({
               </span>
             </div>
             {user
-              ? <button className="secondary-button" onClick={onLogout}>Wyloguj</button>
-              : <button className="primary-button" onClick={onLogin}>Zaloguj / Zarejestruj</button>}
+              ? <button type="button" className="secondary-button" onClick={onLogout}>Wyloguj</button>
+              : <button type="button" className="primary-button" onClick={onLogin}>Zaloguj / Zarejestruj</button>}
           </div>
           <div className="setting-row">
-            <div><strong>Język interfejsu</strong><span>Interfejs jest dostępny po polsku.</span></div>
-            <select disabled defaultValue="Polski"><option>Polski</option></select>
+            <div>
+              <strong>Język interfejsu</strong>
+              <span>Aplikacja PromptLab jest obecnie dostępna wyłącznie w języku polskim.</span>
+            </div>
+            <span className="settings-lang-badge">Polski (PL)</span>
           </div>
           <div className="setting-row">
             <div>
@@ -1984,7 +2787,7 @@ function SettingsPage({
                           : 'Wyślij link ponownie'}
                     </button>
                     <a className="secondary-button" href="/verify-email" style={{ textDecoration: 'none' }}>
-                      Mam już token
+                      Wpisz kod weryfikacyjny
                     </a>
                   </div>
                 )}
@@ -2310,8 +3113,9 @@ function SettingsPage({
 }
 
 export default function Page() {
-  const [view, setView] = useState<'landing' | 'app' | 'auth'>('landing')
-  const [page, setPage] = useState('dashboard')
+  const [view, setView] = useState<AppView>('landing')
+  const [page, setPage] = useState<AppPage>('dashboard')
+  const [authInitialMode, setAuthInitialMode] = useState<AuthMode>('login')
   const [freshKey, setFreshKey] = useState(0)
   const [sidebarOpen, setSidebarOpen] = useState(false)
   const [user, setUser] = useState<User | null>(null)
@@ -2320,14 +3124,51 @@ export default function Page() {
   const [testSeed, setTestSeed] = useState<ExperimentSeed | null>(null)
   const [bootstrapped, setBootstrapped] = useState(false)
   const [accountDeleteNotice, setAccountDeleteNotice] = useState('')
+  const [toasts, setToasts] = useState<ToastMessage[]>([])
+  const toastIdCounter = useRef(0)
 
-  useEffect(() => {
-    if (new URLSearchParams(window.location.search).get('page') === 'settings') {
-      setPage('settings')
-    }
+  const notify = useCallback((type: ToastType, message: string) => {
+    const cleaned = message.trim()
+    if (!cleaned) return
+    setToasts((prev) => {
+      if (prev.length > 0 && prev[prev.length - 1].message === cleaned && prev[prev.length - 1].type === type) {
+        return prev
+      }
+      toastIdCounter.current += 1
+      return [...prev.slice(-3), { id: toastIdCounter.current, type, message: cleaned }]
+    })
   }, [])
 
-  const refreshSession = async () => {
+  const dismissToast = useCallback((id: number) => {
+    setToasts((prev) => prev.filter((item) => item.id !== id))
+  }, [])
+
+  const navigate = useCallback(
+    (nextView: AppView, nextPage: AppPage = 'dashboard', nextAuthSubMode: 'login' | 'register' = 'login', replace = false) => {
+      setView(nextView)
+      setPage(nextPage)
+      if (nextView === 'forgot-password') {
+        setAuthInitialMode('forgot')
+      } else if (nextView === 'auth') {
+        setAuthInitialMode(nextAuthSubMode)
+      }
+
+      if (typeof window !== 'undefined') {
+        const targetUrl = buildUrlForState(nextView, nextPage, nextAuthSubMode)
+        const currentUrl = `${window.location.pathname}${window.location.search}`
+        if (targetUrl !== currentUrl) {
+          if (replace) {
+            window.history.replaceState({ view: nextView, page: nextPage, authMode: nextAuthSubMode }, '', targetUrl)
+          } else {
+            window.history.pushState({ view: nextView, page: nextPage, authMode: nextAuthSubMode }, '', targetUrl)
+          }
+        }
+      }
+    },
+    [],
+  )
+
+  const refreshSession = useCallback(async () => {
     const s = await api.session()
     if (s.authenticated && s.user) {
       setUser(s.user)
@@ -2335,48 +3176,112 @@ export default function Page() {
     }
     setUser(null)
     return null
-  }
+  }, [])
 
   useEffect(() => {
+    const initialLocation = parseLocationState()
     refreshSession()
-      .then((u) => { if (u) setView('app') })
-      .catch(() => { setUser(null) })
+      .then((u) => {
+        if (u) {
+          if (initialLocation.view === 'landing') {
+            navigate('landing', 'dashboard', 'login', true)
+          } else {
+            navigate('app', initialLocation.page, 'login', true)
+          }
+        } else if (initialLocation.view) {
+          navigate(initialLocation.view, initialLocation.page, initialLocation.authMode, true)
+        } else {
+          navigate('landing', 'dashboard', 'login', true)
+        }
+      })
+      .catch(() => {
+        setUser(null)
+        if (initialLocation.view) {
+          navigate(initialLocation.view, initialLocation.page, initialLocation.authMode, true)
+        }
+      })
       .finally(() => setBootstrapped(true))
-  }, [])
+  }, [navigate, refreshSession])
+
+  useEffect(() => {
+    if (!bootstrapped) return
+    const handlePopState = () => {
+      setSidebarOpen(false)
+      const loc = parseLocationState()
+      if (user && (loc.view === 'auth' || loc.view === 'forgot-password')) {
+        navigate('app', loc.page, 'login', true)
+        return
+      }
+      if (loc.view) {
+        setView(loc.view)
+        setPage(loc.page)
+        if (loc.view === 'forgot-password') {
+          setAuthInitialMode('forgot')
+        } else if (loc.view === 'auth') {
+          setAuthInitialMode(loc.authMode)
+        }
+      } else {
+        setView(user ? 'app' : 'landing')
+        setPage('dashboard')
+      }
+    }
+    window.addEventListener('popstate', handlePopState)
+    return () => window.removeEventListener('popstate', handlePopState)
+  }, [bootstrapped, navigate, user])
+
+  useEffect(() => {
+    if (!sidebarOpen) return
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setSidebarOpen(false)
+      }
+    }
+    window.addEventListener('keydown', handleKeyDown)
+    return () => window.removeEventListener('keydown', handleKeyDown)
+  }, [sidebarOpen])
 
   useEffect(() => {
     if (!bootstrapped) return
     const revalidate = () => {
-      if (view !== 'auth') void refreshSession().catch(() => setUser(null))
+      if (view !== 'auth' && view !== 'forgot-password') {
+        void refreshSession().catch(() => setUser(null))
+      }
     }
     window.addEventListener('focus', revalidate)
     return () => window.removeEventListener('focus', revalidate)
-  }, [bootstrapped, view])
+  }, [bootstrapped, refreshSession, view])
 
   const logout = async () => {
-    try { await api.logout() } catch { /* ignore */ }
+    try {
+      await api.logout()
+    } catch {
+      /* ignore */
+    }
     setUser(null)
+    notify('info', 'Wylogowano z konta.')
   }
 
-  const handleAuthSuccess = async (u: User) => {
+  const handleAuthSuccess = (u: User) => {
     setUser(u)
     setAccountDeleteNotice('')
-    setView('app')
+    navigate('app', page)
   }
 
   const handleAccountDeleted = (message: string) => {
     setUser(null)
-    setPage('dashboard')
     setAccountDeleteNotice(message)
-    setView('landing')
+    navigate('landing', 'dashboard')
   }
 
   const returnToLanding = () => {
-    setPage('dashboard')
     setTestSeed(null)
     setRestoredSession(null)
     setSidebarOpen(false)
-    setView('landing')
+    navigate('landing', 'dashboard')
+  }
+
+  const openAuthView = (initialMode: 'login' | 'register' = 'login') => {
+    navigate('auth', page, initialMode)
   }
 
   const handleTestPrompt = (variants: Variant[], activeVariant: Variant) => {
@@ -2398,57 +3303,96 @@ export default function Page() {
       v3: contentByStyle.krok_po_kroku,
       activeSlot: slotByStyle[activeVariant.style],
     })
-    setPage('tests')
+    navigate('app', 'tests')
   }
 
   if (!bootstrapped) {
-    return <div className="page-wrap" style={{ padding: 40 }}><p className="loading-inline">Ładowanie PromptLab…</p></div>
+    return (
+      <>
+        <ToastContainer toasts={toasts} onDismiss={dismissToast} />
+        <div className="page-wrap" style={{ padding: 40 }}><p className="loading-inline">Ładowanie PromptLab…</p></div>
+      </>
+    )
   }
 
   if (view === 'landing') {
     return (
-      <Landing
-        notice={accountDeleteNotice}
-        onAuth={() => setView('auth')}
-        user={user}
-        onEnter={(s) => {
-          setRestoredSession(null)
-          if (s) { setSeed(s); setFreshKey((k) => k + 1) }
-          setPage('dashboard')
-          setView('app')
-        }}
-      />
+      <>
+        <ToastContainer toasts={toasts} onDismiss={dismissToast} />
+        <Landing
+          notice={accountDeleteNotice}
+          onAuth={(initialMode) => openAuthView(initialMode || 'login')}
+          user={user}
+          onEnter={(s) => {
+            setRestoredSession(null)
+            if (s) {
+              setSeed(s)
+              setFreshKey((k) => k + 1)
+            }
+            navigate('app', 'dashboard')
+          }}
+        />
+      </>
     )
   }
 
-  if (view === 'auth') {
+  if (view === 'auth' || view === 'forgot-password') {
     return (
-      <AuthView
-        onCancel={() => setView(user ? 'app' : 'landing')}
-        onSuccess={handleAuthSuccess}
-      />
+      <>
+        <ToastContainer toasts={toasts} onDismiss={dismissToast} />
+        <AuthView
+          initialMode={view === 'forgot-password' ? 'forgot' : authInitialMode}
+          onModeChange={(nextMode) => {
+            if (nextMode === 'forgot') {
+              navigate('forgot-password', page, 'login', true)
+            } else {
+              navigate('auth', page, nextMode, true)
+            }
+          }}
+          onCancel={() => navigate(user ? 'app' : 'landing', page)}
+          onHome={returnToLanding}
+          onSuccess={handleAuthSuccess}
+          onNotify={notify}
+        />
+      </>
     )
   }
 
   return (
     <div className="app-shell">
+      <ToastContainer toasts={toasts} onDismiss={dismissToast} />
       <div className="mobile-bar">
         <Logo onHome={returnToLanding} />
-        <button className="icon-button" aria-label="Otwórz menu" onClick={() => setSidebarOpen(true)}><Menu size={20} /></button>
+        <button
+          type="button"
+          className="icon-button"
+          aria-label={sidebarOpen ? 'Zamknij menu nawigacji' : 'Otwórz menu nawigacji'}
+          aria-expanded={sidebarOpen}
+          aria-controls="workspace-sidebar"
+          onClick={() => setSidebarOpen((prev) => !prev)}
+        >
+          <Menu size={20} />
+        </button>
       </div>
-      {sidebarOpen && <div className="sidebar-backdrop" onClick={() => setSidebarOpen(false)} />}
+      {sidebarOpen && <div className="sidebar-backdrop" onClick={() => setSidebarOpen(false)} aria-hidden="true" />}
       <Sidebar
         page={page}
         setPage={(nextPage) => {
           if (nextPage !== 'tests') setTestSeed(null)
-          setPage(nextPage)
+          navigate('app', nextPage)
         }}
         open={sidebarOpen}
         onClose={() => setSidebarOpen(false)}
-        onNew={() => { setSeed(null); setRestoredSession(null); setTestSeed(null); setPage('dashboard'); setFreshKey((k) => k + 1) }}
+        onNew={() => {
+          setSeed(null)
+          setRestoredSession(null)
+          setTestSeed(null)
+          setFreshKey((k) => k + 1)
+          navigate('app', 'dashboard')
+        }}
         user={user}
         onLogout={logout}
-        onLogin={() => setView('auth')}
+        onLogin={() => openAuthView('login')}
         onHome={returnToLanding}
       />
       {page === 'dashboard' && (
@@ -2457,35 +3401,56 @@ export default function Page() {
           user={user}
           seed={seed}
           restoredSession={restoredSession}
-          onNeedAuth={() => setView('auth')}
+          onNeedAuth={() => openAuthView('login')}
           onTestPrompt={handleTestPrompt}
           onHome={returnToLanding}
+          onNotify={notify}
         />
       )}
       {page === 'examples' && (
-        <ExamplesPage onUse={(prompt, category) => { setSeed({ prompt, category }); setRestoredSession(null); setPage('dashboard'); setFreshKey((k) => k + 1) }} />
+        <ExamplesPage
+          onHome={returnToLanding}
+          onUse={(prompt, category) => {
+            setSeed({ prompt, category })
+            setRestoredSession(null)
+            setFreshKey((k) => k + 1)
+            navigate('app', 'dashboard')
+          }}
+        />
       )}
       {page === 'history' && (
         <HistoryPage
           user={user}
-          onNeedAuth={() => setView('auth')}
+          onHome={returnToLanding}
+          onNeedAuth={() => openAuthView('login')}
+          onNotify={notify}
           onOpen={(session) => {
             setRestoredSession(session)
             setSeed(null)
-            setPage('dashboard')
             setFreshKey((k) => k + 1)
+            navigate('app', 'dashboard')
           }}
         />
       )}
-      {page === 'tests' && <ExperimentsPage user={user} onNeedAuth={() => setView('auth')} seed={testSeed || undefined} />}
+      {page === 'tests' && (
+        <ExperimentsPage
+          user={user}
+          onHome={returnToLanding}
+          onNeedAuth={() => openAuthView('login')}
+          onNotify={notify}
+          seed={testSeed || undefined}
+        />
+      )}
       {page === 'settings' && (
         <SettingsPage
           user={user}
           onLogout={logout}
-          onLogin={() => setView('auth')}
+          onLogin={() => openAuthView('login')}
+          onHome={returnToLanding}
           onUserUpdated={(updated) => setUser(updated)}
           onRefreshUser={refreshSession}
           onAccountDeleted={handleAccountDeleted}
+          onNotify={notify}
         />
       )}
     </div>

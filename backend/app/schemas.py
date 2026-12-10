@@ -68,6 +68,31 @@ class PasswordChangeResponse(BaseModel):
     user: UserOut
 
 
+class ForgotPasswordRequest(BaseModel):
+    email: EmailStr
+
+
+class ResetPasswordRequest(BaseModel):
+    token: str = Field(min_length=16, max_length=256)
+    new_password: str = Field(min_length=8, max_length=128)
+    confirm_password: str = Field(min_length=8, max_length=128)
+
+    @field_validator("token")
+    @classmethod
+    def clean_token(cls, value: str) -> str:
+        cleaned = value.strip()
+        if len(cleaned) < 16:
+            raise ValueError("Token resetowania hasła jest nieprawidłowy.")
+        return cleaned
+
+    @model_validator(mode="after")
+    def validate_passwords(self) -> ResetPasswordRequest:
+        if self.new_password != self.confirm_password:
+            raise ValueError("Nowe hasło i jego potwierdzenie muszą być identyczne.")
+        validate_password_policy(self.new_password)
+        return self
+
+
 class AccountDeleteRequest(BaseModel):
     current_password: str = Field(min_length=1, max_length=128)
 

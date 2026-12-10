@@ -1,6 +1,6 @@
 # Project structure: promptlab
 
-Generated: 2026-12-10T12:01:20.245995
+Generated: 2026-12-10T14:43:56.566834
 
 ## 1. Project overview
 
@@ -52,6 +52,8 @@ frontend/
         globals.css
         layout.tsx
         page.tsx
+        reset-password/
+            page.tsx
         verify-email/
             page.tsx
     components/
@@ -141,6 +143,7 @@ flowchart TB
 - `frontend/app/globals.css`
 - `frontend/app/layout.tsx`
 - `frontend/app/page.tsx`
+- `frontend/app/reset-password/page.tsx`
 - `frontend/app/verify-email/page.tsx`
 - `frontend/components.json`
 - `frontend/components/ui/button.tsx`
@@ -158,8 +161,8 @@ flowchart TB
 
 ## 5. Export summary
 
-- Files discovered: 49
-- Files included in code export: 49
+- Files discovered: 50
+- Files included in code export: 50
 - Files skipped: 0
 
 ## 6. Skipped files

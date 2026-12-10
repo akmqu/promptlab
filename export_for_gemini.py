@@ -1,4 +1,3 @@
-
 from pathlib import Path
 import re
 from datetime import datetime
@@ -72,15 +71,28 @@ EXCLUDED_FILES = {
     "pnpm-lock.yaml",
 }
 
-# Dodatkowe zabezpieczenie: maskowanie potencjalnych sekretów
-SECRET_PATTERNS = [
+# Bezpieczne maskowanie sekretów:
+# - nie dopasowuje przez znaki nowej linii ([ \t]* zamiast \s*)
+# - nie dopasowuje operatorów == / === ((?![=]))
+# - w kodzie źródłowym maskuje wyłącznie niepuste literały w cudzysłowach
+CODE_SECRET_PATTERNS = [
     (
         re.compile(
-            r'(?i)(api[_-]?key|secret[_-]?key|access[_-]?token|'
-            r'auth[_-]?token|password|passwd|client[_-]?secret)'
-            r'(\s*[:=]\s*)(["\']?)[^\s"\']+'
+            r'(?i)\b(api[_-]?key|secret[_-]?key|access[_-]?token|'
+            r'auth[_-]?token|client[_-]?secret)\b'
+            r'([ \t]*[:=][ \t]*)(?!=)(["\'])([^"\'\r\n]{8,})\3'
         ),
-        r'\1\2\3[REDACTED]'
+        r'\1\2\3[REDACTED]\3',
+    ),
+]
+
+ENV_SECRET_PATTERNS = [
+    (
+        re.compile(
+            r'(?im)^([ \t]*[A-Z0-9_]*(?:KEY|SECRET|TOKEN|PASSWORD|PASSWD)[A-Z0-9_]*)'
+            r'([ \t]*=[ \t]*)(["\']?)([^\r\n#"\']+)(["\']?)'
+        ),
+        r'\1\2\3[REDACTED]\5',
     ),
 ]
 
@@ -106,10 +118,11 @@ def should_include(path: Path) -> bool:
     return False
 
 
-def redact_secrets(content: str) -> str:
-    """Maskuje typowe wartości sekretów w plikach tekstowych."""
+def redact_secrets(content: str, path: Path) -> str:
+    """Maskuje wyłącznie faktyczne wartości sekretów, nie naruszając typów ani składni kodu."""
 
-    for pattern, replacement in SECRET_PATTERNS:
+    patterns = ENV_SECRET_PATTERNS if path.name.startswith(".env") else CODE_SECRET_PATTERNS
+    for pattern, replacement in patterns:
         content = pattern.sub(replacement, content)
 
     return content
@@ -232,7 +245,7 @@ def create_code_file(files):
                     continue
 
                 content = file.read_text(encoding="utf-8-sig")
-                content = redact_secrets(content)
+                content = redact_secrets(content, relative)
 
                 output.write("\n\n")
                 output.write("=" * 80 + "\n")
