@@ -259,11 +259,11 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
 }
 
 export const api = {
-  register(payload: { email: string; password: [REDACTED]; display_name: string }): Promise<User> {
+  register(payload: { email: string; password: string; display_name: string }): Promise<User> {
     return request<User>('/auth/register', { method: 'POST', body: payload })
   },
 
-  login(payload: { email: string; password: [REDACTED] }): Promise<User> {
+  login(payload: { email: string; password: string }): Promise<User> {
     return request<User>('/auth/login', { method: 'POST', body: payload })
   },
 
@@ -280,9 +280,9 @@ export const api = {
   },
 
   changePassword(payload: {
-    current_password: [REDACTED]
-    new_password: [REDACTED]
-    confirm_password: [REDACTED]
+    current_password: string
+    new_password: string
+    confirm_password: string
   }): Promise<{ message: string; user: User }> {
     return request<{ message: string; user: User }>('/auth/change-password', {
       method: 'POST',
@@ -299,8 +299,8 @@ export const api = {
 
   resetPassword(payload: {
     token: string
-    new_password: [REDACTED]
-    confirm_password: [REDACTED]
+    new_password: string
+    confirm_password: string
   }): Promise<{ message: string }> {
     return request<{ message: string }>('/auth/reset-password', {
       method: 'POST',
@@ -308,7 +308,7 @@ export const api = {
     })
   },
 
-  deleteAccount(payload: { current_password: [REDACTED] }): Promise<{ message: string }> {
+  deleteAccount(payload: { current_password: string }): Promise<{ message: string }> {
     return request<{ message: string }>('/auth/account', {
       method: 'DELETE',
       body: payload,
